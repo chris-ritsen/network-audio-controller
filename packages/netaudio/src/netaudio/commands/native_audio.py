@@ -35,23 +35,19 @@ def devices(
 
 
 @app.command(
-    help="Run a foreground virtual audio endpoint with native audio devices or explicit WAVE adapters on Linux."
+    help="Run a virtual device in the foreground from a configuration, as `virtual start --foreground --configuration` does. Audio needs Linux."
 )
 def serve(
     configuration: Path = typer.Option(
         ...,
         exists=True,
         dir_okay=False,
-        help="JSON with endpoint identity, interface, clock_transport, state_directory, profile and audio. Native JACK exposes unconnected send_N and receive_N ports for the configured channels. Wave adapters use explicit input and output files.",
+        help="JSON with endpoint identity, interface and profile; audio, clock_transport and state_directory turn media on. Native JACK exposes unconnected send_N and receive_N ports for the configured channels. Wave adapters use explicit input and output files.",
     ),
     duration: int | None = typer.Option(
         None, min=1, help="Stop after this many seconds; otherwise run until interrupted."
     ),
 ) -> NoReturn:
-    if sys.platform != "linux":
-        typer.echo("Error: the virtual endpoint currently requires Linux.", err=True)
-        raise typer.Exit(code=1)
-
     arguments = ["serve", "--configuration", str(configuration)]
 
     if duration is not None:

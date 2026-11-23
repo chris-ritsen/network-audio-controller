@@ -24,16 +24,6 @@ const MAXIMUM_CLIENTS: usize = 64;
 const CLIENT_QUEUE_CAPACITY: usize = 64;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TransportConfiguration {
-    #[default]
-    Exclusive,
-    Shared {
-        socket: PathBuf,
-    },
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {

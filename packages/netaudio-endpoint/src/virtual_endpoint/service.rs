@@ -1,16 +1,23 @@
+#[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use anyhow::bail;
 
 pub struct Service {
+    #[cfg(target_os = "linux")]
     socket: Option<(UnixDatagram, SocketAddr)>,
     last_status: Option<String>,
 }
 
 impl Service {
     pub fn open() -> Result<Self> {
+        #[cfg(target_os = "linux")]
         let socket = std::env::var_os("NOTIFY_SOCKET")
             .map(|path| -> Result<_> {
                 let bytes = path.as_bytes();
@@ -25,11 +32,13 @@ impl Service {
             })
             .transpose()?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
             socket,
             last_status: None,
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn send(&self, message: &str) -> Result<()> {
         if let Some((socket, address)) = &self.socket {
             let sent = socket.send_to_addr(message.as_bytes(), address)?;
@@ -42,32 +51,25 @@ impl Service {
         Ok(())
     }
 
-    pub fn ready(&mut self, clock_usable: bool, reason: &str) -> Result<()> {
-        let status = Self::status_text(clock_usable, reason);
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn send(&self, _message: &str) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn ready(&mut self, status: String) -> Result<()> {
         self.send(&format!("READY=1\nSTATUS={status}"))?;
         self.last_status = Some(status);
         Ok(())
     }
 
-    pub fn status(&mut self, clock_usable: bool, reason: &str) -> Result<()> {
-        let status = Self::status_text(clock_usable, reason);
-
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn status(&mut self, status: String) -> Result<()> {
         if self.last_status.as_ref() != Some(&status) {
             self.send(&format!("STATUS={status}"))?;
             self.last_status = Some(status);
         }
 
         Ok(())
-    }
-
-    fn status_text(clock_usable: bool, reason: &str) -> String {
-        if clock_usable {
-            "Control service ready; audio adapter open; network clock usable".into()
-        } else {
-            format!(
-                "Control service ready; audio adapter open; media waiting for network clock: {reason}"
-            )
-        }
     }
 
     pub fn stopping(&self, failure: Option<&anyhow::Error>) -> Result<()> {

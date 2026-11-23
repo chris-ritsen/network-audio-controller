@@ -164,7 +164,11 @@ fn read_number(path: impl AsRef<Path>) -> Result<u64> {
     Ok(std::fs::read_to_string(path)?.trim().parse()?)
 }
 
-pub fn interface(name: &str, address: Ipv4Addr) -> Result<Interface> {
+pub fn interface(
+    name: &str,
+    address: Ipv4Addr,
+    hardware_address: Option<[u8; 6]>,
+) -> Result<Interface> {
     if name.is_empty()
         || name.bytes().any(|byte| byte == b'/' || byte == 0)
         || matches!(name, "." | "..")
@@ -185,8 +189,11 @@ pub fn interface(name: &str, address: Ipv4Addr) -> Result<Interface> {
         .index
         .filter(|index| *index != 0)
         .context("selected interface index is unavailable")?;
-    let hardware_address = netaudio_core::netif::host_mac_for_ipv4(address)
-        .context("selected interface hardware address is unavailable")?;
+    let hardware_address = match hardware_address {
+        Some(hardware_address) => hardware_address,
+        None => netaudio_core::netif::host_mac_for_ipv4(address)
+            .context("selected interface hardware address is unavailable")?,
+    };
     let flags = u32::from_str_radix(
         std::fs::read_to_string(format!("/sys/class/net/{name}/flags"))?
             .trim()
@@ -267,17 +274,24 @@ pub struct InterfaceObserver {
 }
 
 impl InterfaceObserver {
-    pub async fn start(name: String, address: Ipv4Addr) -> Result<Self> {
+    pub async fn start(
+        name: String,
+        address: Ipv4Addr,
+        hardware_address: Option<[u8; 6]>,
+    ) -> Result<Self> {
         let notifications = InterfaceNotifications::new()?;
         let selected_name = name.clone();
-        let initial = spawn_background(move || interface(&selected_name, address)).await??;
+        let initial =
+            spawn_background(move || interface(&selected_name, address, hardware_address))
+                .await??;
         let baseline = initial.clone();
         let worker = tokio::spawn(async move {
             loop {
                 notifications.changed(baseline.index).await?;
                 let selected_name = name.clone();
                 let current =
-                    spawn_background(move || interface(&selected_name, address)).await??;
+                    spawn_background(move || interface(&selected_name, address, hardware_address))
+                        .await??;
 
                 if current != baseline {
                     return Ok(current);

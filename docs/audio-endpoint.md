@@ -1,7 +1,16 @@
 # Linux audio endpoint
 
-`netaudio audio serve --configuration endpoint.json` runs a bidirectional
-native-v2 endpoint. The profile selects 8000–192000 Hz signed 16-, 24- or 32-bit PCM,
+A virtual device is one program. `netaudio virtual start` runs it with media
+off: it answers discovery and control requests on any platform, refuses flow
+requests and follows no clock. A configuration with an `audio` object turns
+media on, which requires Linux, `local_clock_identity`,
+`parent_clock_identity` and `state_directory`.
+
+`netaudio virtual start --configuration endpoint.json` runs one device from a
+configuration in the background, and
+`netaudio audio serve --configuration endpoint.json` runs it in the
+foreground. With audio it is a bidirectional native-v2 endpoint. The profile
+selects 8000–192000 Hz signed 16-, 24- or 32-bit PCM,
 with independently owned transmit and receive flows. Native audio adapters
 and explicit WAVE files are separate input/output choices. Linux wheels include
 the JACK adapter; it dynamically loads the installed JACK library and never

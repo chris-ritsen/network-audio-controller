@@ -23,16 +23,18 @@ pub enum Channel {
     ReceiveMedia(usize),
 }
 
-#[cfg(target_env = "musl")]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 pub(crate) type ControlLength = libc::socklen_t;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub(crate) type ControlLength = usize;
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn control_length(length: usize) -> ControlLength {
     length as ControlLength
 }
 
+#[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn control_length_usize(length: ControlLength) -> usize {
     length as usize
@@ -58,6 +60,10 @@ impl Monotonic {
             started: std::time::Instant::now(),
             incarnation,
         }
+    }
+
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
     }
 
     pub fn now(&self) -> u64 {
@@ -95,6 +101,16 @@ pub fn enable_multicast_publication(socket: &UdpSocket, address: Ipv4Addr) -> Re
     socket.set_multicast_if_v4(&address)?;
     socket.set_multicast_ttl_v4(LOCAL_MULTICAST_TIME_TO_LIVE)?;
     socket.set_multicast_loop_v4(true)?;
+    Ok(())
+}
+
+pub fn reply(socket: &UdpSocket, peer: SocketAddrV4, bytes: &[u8]) -> Result<()> {
+    let length = socket.try_send_to(bytes, peer.into())?;
+
+    if length != bytes.len() {
+        bail!("control socket submitted an incomplete datagram");
+    }
+
     Ok(())
 }
 

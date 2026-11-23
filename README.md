@@ -59,10 +59,13 @@ three platforms, including native libraries and installed Python packages.
   admitted session context, records it, and attempts one owned STOP. It preserves
   allocation outcomes and uncertain cleanup without retrying mutations. See
   `netaudio audio receive-unicast --help` for the required session fields.
-  On Linux, `netaudio audio serve --configuration endpoint.json` runs the
-  bidirectional virtual endpoint with configurable channel counts and
-  48 kHz/24-bit network PCM. Native JACK ports or explicit WAVE adapters
-  provide local input/output. `netaudio audio clock-serve --socket PATH`
+  `netaudio virtual start` runs virtual devices that answer discovery and
+  control requests with media off, on any platform. On Linux,
+  `netaudio virtual start --configuration endpoint.json` runs the same
+  device with audio: configurable channel counts and 48 kHz/24-bit network
+  PCM, with native JACK ports or explicit WAVE adapters for local
+  input/output. `netaudio audio serve --configuration endpoint.json` is the
+  same command in the foreground. `netaudio audio clock-serve --socket PATH`
   shares one PTP transport among independent endpoint processes on the host.
   See [endpoint configuration and operating limits](docs/audio-endpoint.md).
   Broader Dante Controller and hardware interoperability remain unqualified.

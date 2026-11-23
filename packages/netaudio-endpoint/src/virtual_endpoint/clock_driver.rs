@@ -10,8 +10,9 @@ use netaudio_core::native_audio::clock::version_one::{self, Body, Packet};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use super::clock_service::{Client, TransportConfiguration};
+use super::clock_service::Client;
 use super::clock_socket::{ClockMapping, ClockSocket, Event, MappingSummary};
+use super::configuration::TransportConfiguration;
 use super::deadline::Deadline;
 use super::sockets::Monotonic;
 

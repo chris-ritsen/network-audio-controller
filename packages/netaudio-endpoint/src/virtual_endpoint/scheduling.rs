@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
+#[cfg(target_os = "linux")]
 use std::io;
 use std::pin::pin;
 use std::rc::Rc;
@@ -21,6 +22,12 @@ pub struct Started {
     thread: Option<ThreadObservation>,
 }
 
+#[cfg(not(target_os = "linux"))]
+fn thread_observation() -> Result<ThreadObservation> {
+    anyhow::bail!("thread scheduling observations require Linux")
+}
+
+#[cfg(target_os = "linux")]
 fn thread_observation() -> Result<ThreadObservation> {
     let mut value = libc::timespec {
         tv_sec: 0,
