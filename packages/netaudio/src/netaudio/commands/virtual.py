@@ -14,8 +14,10 @@ import time
 import uuid
 from collections import deque
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, NoReturn, Optional
 
+import click
 import typer
 
 from netaudio.cli_support.context import HELP_CONTEXT_SETTINGS
@@ -52,6 +54,8 @@ RUNTIME_DIRECTORY = _default_runtime_directory()
 PIDFILE = os.path.join(RUNTIME_DIRECTORY, "virtual.pid")
 LOGFILE = os.path.join(RUNTIME_DIRECTORY, "virtual.log")
 START_LOCKFILE = os.path.join(RUNTIME_DIRECTORY, "virtual-start.lock")
+MEDIA_START_TIMEOUT_SECONDS = 90.0
+SHAPE_OPTIONS = ("count", "interface", "model", "name", "rx", "sample_rate", "tx")
 START_TIMEOUT_SECONDS = 10.0
 STOP_TIMEOUT_SECONDS = 5.0
 KILL_TIMEOUT_SECONDS = 1.0
@@ -298,8 +302,10 @@ def _notify_when_process_exits(process: subprocess.Popen[Any], readiness_port: i
         logger.debug("Could not report child-process exit to startup waiter: %s", exception)
 
 
-def _wait_for_startup(process: subprocess.Popen[Any], readiness_listener: socket.socket, token: str) -> dict[str, Any]:
-    deadline = time.monotonic() + START_TIMEOUT_SECONDS
+def _wait_for_startup(
+    process: subprocess.Popen[Any], readiness_listener: socket.socket, token: str, timeout: float
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
     readiness_port = int(readiness_listener.getsockname()[1])
     exit_notifier = threading.Thread(
         target=_notify_when_process_exits,
@@ -312,19 +318,19 @@ def _wait_for_startup(process: subprocess.Popen[Any], readiness_listener: socket
     while True:
         remaining_seconds = deadline - time.monotonic()
         if remaining_seconds <= 0:
-            raise VirtualLifecycleError(f"startup timed out after {START_TIMEOUT_SECONDS:g} seconds")
+            raise VirtualLifecycleError(f"startup timed out after {timeout:g} seconds")
         readiness_listener.settimeout(remaining_seconds)
         try:
             connection, _peer_address = readiness_listener.accept()
         except TimeoutError as exception:
-            raise VirtualLifecycleError(f"startup timed out after {START_TIMEOUT_SECONDS:g} seconds") from exception
+            raise VirtualLifecycleError(f"startup timed out after {timeout:g} seconds") from exception
         except OSError as exception:
             raise VirtualLifecycleError(f"could not receive child-process startup response: {exception}") from exception
 
         with connection:
             read_timeout = deadline - time.monotonic()
             if read_timeout <= 0:
-                raise VirtualLifecycleError(f"startup timed out after {START_TIMEOUT_SECONDS:g} seconds")
+                raise VirtualLifecycleError(f"startup timed out after {timeout:g} seconds")
             message = _read_readiness_message(connection, read_timeout)
         if message.get("token") != token or message.get("pid") != process.pid:
             logger.warning("Ignored startup response that did not match the spawned process")
@@ -379,7 +385,7 @@ def _interface_address(interface: Optional[str]) -> Optional[str]:
     return addresses[0].address
 
 
-def _simulation_arguments(
+def _shape_arguments(
     *,
     name: str,
     model: str,
@@ -390,7 +396,7 @@ def _simulation_arguments(
     count: int,
 ) -> list[str]:
     arguments = [
-        "simulate",
+        "serve",
         "--count",
         str(count),
         "--model",
@@ -409,7 +415,29 @@ def _simulation_arguments(
     return arguments
 
 
-def _start_background_claimed(name: str, arguments: list[str]) -> None:
+def _read_configuration(configuration: Path) -> dict[str, Any]:
+    try:
+        with open(configuration, encoding="utf-8") as configuration_file:
+            content = json.load(configuration_file)
+    except (OSError, ValueError) as exception:
+        raise typer.BadParameter(f"could not read {configuration}: {exception}") from exception
+    if not isinstance(content, dict) or not isinstance(content.get("name"), str):
+        raise typer.BadParameter(f"{configuration} does not name a device")
+    return content
+
+
+def _reject_shape_options(context: typer.Context) -> None:
+    given = [
+        option
+        for option in SHAPE_OPTIONS
+        if context.get_parameter_source(option) is click.core.ParameterSource.COMMANDLINE
+    ]
+    if given:
+        names = ", ".join("--" + option.replace("_", "-") for option in given)
+        raise typer.BadParameter(f"--configuration cannot be combined with {names}")
+
+
+def _start_background_claimed(name: str, arguments: list[str], timeout: float) -> None:
     existing = _existing_managed_process()
     if existing is not None:
         raise VirtualLifecycleError(f"already running (PID {existing.pid})")
@@ -430,7 +458,7 @@ def _start_background_claimed(name: str, arguments: list[str]) -> None:
         try:
             with open(LOGFILE, "w", encoding="utf-8") as log_file:
                 process = subprocess.Popen(command, stdout=log_file, stderr=log_file, **popen_options)
-            message = _wait_for_startup(process, readiness_listener, token)
+            message = _wait_for_startup(process, readiness_listener, token, timeout)
             _write_process_record(ProcessRecord(pid=process.pid, token=token, name=name, started_at=time.time()))
         except BaseException:
             if process is not None:
@@ -453,23 +481,33 @@ def _start_virtual(
     interface: Optional[str],
     foreground: bool,
     count: int = 1,
+    configuration: Optional[Path] = None,
 ) -> None:
-    _validate_configuration(tx, rx, sample_rate, count)
-    arguments = _simulation_arguments(
-        name=name,
-        model=model,
-        tx=tx,
-        rx=rx,
-        sample_rate=sample_rate,
-        interface=_interface_address(interface),
-        count=count,
-    )
+    timeout = START_TIMEOUT_SECONDS
+
+    if configuration is None:
+        _validate_configuration(tx, rx, sample_rate, count)
+        arguments = _shape_arguments(
+            name=name,
+            model=model,
+            tx=tx,
+            rx=rx,
+            sample_rate=sample_rate,
+            interface=_interface_address(interface),
+            count=count,
+        )
+    else:
+        content = _read_configuration(configuration)
+        name = content["name"]
+        arguments = ["serve", "--configuration", str(configuration)]
+        if content.get("audio") is not None:
+            timeout = MEDIA_START_TIMEOUT_SECONDS
 
     if foreground:
         endpoint_worker.execute(arguments)
 
     with _startup_claim():
-        _start_background_claimed(name, arguments)
+        _start_background_claimed(name, arguments, timeout)
 
 
 def _report_lifecycle_error(exception: VirtualLifecycleError) -> NoReturn:
@@ -479,6 +517,7 @@ def _report_lifecycle_error(exception: VirtualLifecycleError) -> NoReturn:
 
 @app.command("start", help="Start the virtual Dante device.")
 def virtual_start(
+    context: typer.Context,
     name: str = typer.Option("netaudio-virtual", "--name", "-n", help="Device name to advertise."),
     model: str = typer.Option("netaudio", "--model", help="Model name to advertise."),
     tx: int = typer.Option(2, "--tx", help="Number of transmitter channels."),
@@ -486,8 +525,17 @@ def virtual_start(
     sample_rate: int = typer.Option(48000, "--sample-rate", "-r", help="Sample rate in Hz."),
     interface: Optional[str] = typer.Option(None, "--interface", "-i", help="Network interface to bind."),
     count: int = typer.Option(1, "--count", help="Number of virtual devices to run on this address."),
+    configuration: Optional[Path] = typer.Option(
+        None,
+        "--configuration",
+        exists=True,
+        dir_okay=False,
+        help="JSON for one device instead of the options above; an audio object in it turns media on (Linux).",
+    ),
     foreground: bool = typer.Option(False, "--foreground", "-f", help="Run in the foreground instead of detaching."),
 ) -> None:
+    if configuration is not None:
+        _reject_shape_options(context)
     try:
         _start_virtual(
             name=name,
@@ -498,6 +546,7 @@ def virtual_start(
             interface=interface,
             foreground=foreground,
             count=count,
+            configuration=configuration,
         )
     except VirtualLifecycleError as exception:
         _report_lifecycle_error(exception)
@@ -581,6 +630,7 @@ def virtual_stop() -> None:
 
 @app.command("restart", help="Restart the virtual Dante device.")
 def virtual_restart(
+    context: typer.Context,
     name: str = typer.Option("netaudio-virtual", "--name", "-n", help="Device name to advertise."),
     model: str = typer.Option("netaudio", "--model", help="Model name to advertise."),
     tx: int = typer.Option(2, "--tx", help="Number of transmitter channels."),
@@ -588,7 +638,16 @@ def virtual_restart(
     sample_rate: int = typer.Option(48000, "--sample-rate", "-r", help="Sample rate in Hz."),
     interface: Optional[str] = typer.Option(None, "--interface", "-i", help="Network interface to bind."),
     count: int = typer.Option(1, "--count", help="Number of virtual devices to run on this address."),
+    configuration: Optional[Path] = typer.Option(
+        None,
+        "--configuration",
+        exists=True,
+        dir_okay=False,
+        help="JSON for one device instead of the options above; an audio object in it turns media on (Linux).",
+    ),
 ) -> None:
+    if configuration is not None:
+        _reject_shape_options(context)
     try:
         _stop_virtual(missing_ok=True)
         _start_virtual(
@@ -600,6 +659,7 @@ def virtual_restart(
             interface=interface,
             foreground=False,
             count=count,
+            configuration=configuration,
         )
     except VirtualLifecycleError as exception:
         _report_lifecycle_error(exception)

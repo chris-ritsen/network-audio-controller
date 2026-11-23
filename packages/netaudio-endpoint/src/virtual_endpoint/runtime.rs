@@ -1,117 +1,60 @@
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
-use netaudio_core::native_audio::clock::discipline::Configuration as ClockConfiguration;
-use netaudio_core::native_audio::clock::version_one::{DEFAULT_DOMAIN, PortIdentity};
+use netaudio_core::native_audio::clock::discipline::Snapshot;
+use netaudio_core::native_audio::clock::version_one::{ETHERNET_TECHNOLOGY, PortIdentity};
+use netaudio_core::native_audio::endpoint_control::Endpoint;
 use netaudio_core::native_audio::endpoint_control::monitoring::{
-    self, Identity, Interface, Manager, Statistics, StatusContext,
+    self, Interface, Manager, Statistics, StatusContext,
 };
-use netaudio_core::native_audio::endpoint_control::{Endpoint, Profile};
-use serde::{Deserialize, Serialize};
+use netaudio_core::native_audio::endpoint_control::source::{self, Action};
+use serde::Serialize;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::clock_driver::Worker;
+pub use super::configuration::{AudioConfiguration, Configuration, StatusPublicationMode};
 use super::deadline::Deadline;
 use super::discovery::Publication;
-use super::platform::{CounterProvider, GenerationIssuer, Generations, InterfaceObserver};
-use super::receive_runtime;
-use super::receiver;
-use super::selection::Candidate;
-use super::sockets::{self, Channel, Datagram, MediaPool, Monotonic};
-use super::source;
+use super::media::{self, Media};
+use super::platform::{CounterProvider, InterfaceObserver};
+use super::service::Service;
+use super::sockets::{self, Channel, Datagram, Monotonic, reply};
+use crate::advertisement::Advertisement;
 
+const MEDIA_OFF_INCARNATION: u64 = 1;
+const MEDIA_OFF_STATUS: &str = "Control service ready; media off";
 const RECEIVE_QUEUE_DATAGRAMS: usize = 256;
-const STATUS_QUEUE_REQUESTS: usize = 64;
 const SOFTWARE_VERSION: u32 = 0x0001_0000;
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StatusPublicationMode {
-    StoredSubscriptions,
-    MulticastAndStoredSubscriptions,
-}
-
-impl StatusPublicationMode {
-    pub fn multicast_destination(self) -> Option<SocketAddrV4> {
-        match self {
-            Self::StoredSubscriptions => None,
-            Self::MulticastAndStoredSubscriptions => {
-                Some(monitoring::CLASS_TWO_MULTICAST_DESTINATION)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Configuration {
-    pub name: String,
-    pub interface: String,
-    pub address: Ipv4Addr,
-    pub identity: Identity,
-    pub status_publication: StatusPublicationMode,
-    pub local_clock_identity: PortIdentity,
-    #[serde(default)]
-    pub clock_transport: super::clock_service::TransportConfiguration,
-    pub parent_clock_identity: PortIdentity,
-    pub state_directory: PathBuf,
-    pub audio: AudioConfiguration,
-    #[serde(default)]
-    pub profile: Profile,
-    #[serde(default)]
-    pub scheduling_thread_observations: bool,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AudioConfiguration {
-    Wave {
-        input: PathBuf,
-        output: Option<PathBuf>,
-    },
-    Native(crate::audio::Configuration),
-}
-
-impl Configuration {
-    pub fn read(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_reader(std::fs::File::open(path)?)?)
-    }
-}
+const STATUS_QUEUE_REQUESTS: usize = 64;
 
 #[derive(Default, Serialize)]
 pub struct Summary {
-    pub scheduling: super::scheduling::Measurements,
-    pub scheduling_thread_observations: bool,
+    pub final_endpoint: Option<Endpoint>,
     pub initialization_canceled: bool,
-    pub routing_replies: u64,
-    pub source_replies: u64,
-    pub monitoring_replies: u64,
-    pub multicast_status_sends: u64,
-    pub unicast_status_sends: u64,
-    pub status_send_failures: u64,
-    pub rejected_datagrams: u64,
-    pub media_failures: u64,
-    pub maximum_clock_observation_nanoseconds: u64,
-    pub clock_mapping: super::clock_socket::MappingSummary,
-    pub submitted_packets: u64,
-    pub maximum_submission_lateness_nanoseconds: u64,
-    pub maximum_receive_deadline_lateness_nanoseconds: u64,
-    pub maximum_observed_datagram_queue: usize,
     pub maximum_datagram_dispatch_delay_nanoseconds: u64,
     pub maximum_datagram_processing_nanoseconds: u64,
-    pub final_clock: Option<netaudio_core::native_audio::clock::discipline::Snapshot>,
-    pub receiver_candidates: Vec<Candidate>,
-    pub receiver_unavailable: Vec<String>,
-    pub source: Option<source::Summary>,
-    pub receive: Option<receive_runtime::Summary>,
-    pub final_endpoint: Option<Endpoint>,
-    pub audio: Option<crate::audio::Statistics>,
+    pub maximum_observed_datagram_queue: usize,
+    #[serde(flatten)]
+    pub media: Option<media::Summary>,
+    pub monitoring_replies: u64,
+    pub multicast_status_sends: u64,
+    pub rejected_datagrams: u64,
+    pub routing_replies: u64,
+    pub scheduling: super::scheduling::Measurements,
+    pub scheduling_thread_observations: bool,
+    pub source_replies: u64,
+    pub status_send_failures: u64,
+    pub unicast_status_sends: u64,
+}
+
+pub struct Description {
+    pub hardware_address: [u8; 6],
+    pub name: String,
+    pub ports: [u16; 4],
 }
 
 struct PendingStatus {
@@ -156,141 +99,93 @@ fn address(socket: &UdpSocket) -> Result<SocketAddrV4> {
     }
 }
 
-fn reply(socket: &UdpSocket, peer: SocketAddrV4, bytes: &[u8]) -> Result<()> {
-    let length = socket.try_send_to(bytes, peer.into())?;
-
-    if length != bytes.len() {
-        bail!("control socket submitted an incomplete datagram");
-    }
-
-    Ok(())
+fn refuse(endpoint: &Endpoint, request: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(match source::admit(endpoint, request)? {
+        Some(Action::Reply(bytes)) => Some(bytes),
+        Some(
+            Action::Allocate {
+                header,
+                ..
+            }
+            | Action::Remap {
+                header,
+                ..
+            }
+            | Action::Stop {
+                header,
+                ..
+            },
+        ) => Some(source::unavailable(header)?),
+        None => None,
+    })
 }
 
-struct Server {
+fn unfollowed_clock() -> Snapshot {
+    Snapshot {
+        complete_observations: 0,
+        estimated_error_nanoseconds: None,
+        fitted_rate_parts_per_billion: None,
+        generation: 0,
+        last_dataset: None,
+        last_fit_rejection: None,
+        network_time: None,
+        parent_identity: PortIdentity {
+            communication_technology: ETHERNET_TECHNOLOGY,
+            identifier: [0; 6],
+            port: 0,
+        },
+        reason: "an endpoint without media follows no clock".to_owned(),
+        usable: false,
+    }
+}
+
+pub struct Server {
+    clock_identity: PortIdentity,
     configuration: Configuration,
-    audio: Option<crate::audio::Engine>,
-    service: super::service::Service,
-    time: Monotonic,
+    counters: Option<CounterProvider>,
+    datagrams: mpsc::Receiver<Datagram>,
     endpoint: Endpoint,
     interface: Interface,
     interface_observer: InterfaceObserver,
-    clock: Worker,
-    source: source::Runtime,
-    receiver_discovery: receiver::Discovery,
-    receive: receive_runtime::Runtime,
-    sockets: ControlSockets,
+    media: Option<Media>,
     monitoring: Manager,
+    pending_status: VecDeque<PendingStatus>,
     publication: Publication,
     readers: JoinSet<(Channel, Result<()>)>,
-    datagrams: mpsc::Receiver<Datagram>,
-    pending_status: VecDeque<PendingStatus>,
-    counters: Option<CounterProvider>,
+    service: Service,
+    sockets: ControlSockets,
     status_job: Option<JoinHandle<Result<StatusObservation>>>,
     summary: Summary,
+    time: Monotonic,
 }
 
 impl Server {
-    async fn start(configuration: Configuration) -> Result<Self> {
-        configuration.profile.validate()?;
-        if let AudioConfiguration::Native(audio) = &configuration.audio
-            && (audio.input_channels.len() != usize::from(configuration.profile.transmit_channels)
-                || audio.output_channels.len()
-                    != usize::from(configuration.profile.receive_channels))
-        {
-            bail!("native channel maps must match the configured directional endpoint counts");
-        }
-        let service = super::service::Service::open()?;
-        let (audio, capture, playback) = match &configuration.audio {
-            AudioConfiguration::Wave {
-                input,
-                output,
-            } => (
-                None,
-                super::pcm::CaptureFactory::Wave {
-                    path: input.clone(),
-                    format: configuration
-                        .profile
-                        .format(configuration.profile.transmit_channels)?,
-                },
-                output
-                    .as_deref()
-                    .map(|path| {
-                        super::playback::Playback::open(
-                            path,
-                            configuration.profile.format(configuration.profile.receive_channels)?,
-                        )
-                    })
-                    .transpose()?,
-            ),
-            AudioConfiguration::Native(native) => {
-                let (engine, capture, playback) = crate::audio::Engine::open(
-                    native,
-                    configuration
-                        .profile
-                        .format(configuration.profile.transmit_channels)?
-                        .samples(),
-                )?;
-                (
-                    Some(engine),
-                    super::pcm::CaptureFactory::Native(capture),
-                    Some(super::playback::Playback::Native(Box::new(playback))),
-                )
-            }
-        };
+    pub async fn start(configuration: Configuration) -> Result<Self> {
+        configuration.validate()?;
+        let settings = configuration.media()?;
+        let service = Service::open()?;
         let endpoint = Endpoint::with_profile(configuration.name.clone(), configuration.profile)?;
-        let mut interface_observer =
-            InterfaceObserver::start(configuration.interface.clone(), configuration.address)
-                .await?;
+        let mut interface_observer = InterfaceObserver::start(
+            configuration.interface.clone(),
+            configuration.address,
+            configuration.hardware_address,
+        )
+        .await?;
         let interface = interface_observer.initial.clone();
 
         if !interface.link_up {
             bail!("selected endpoint interface is down");
         }
 
-        let mut issuer = GenerationIssuer::open(
-            &configuration.state_directory,
-            &configuration.name,
-            configuration.identity,
-        )?;
-        let incarnation = u64::from(issuer.reserve()?);
-        let time = Monotonic::new(incarnation);
-        let mut clock = Worker::start(
-            configuration.address,
-            ClockConfiguration {
-                domain: DEFAULT_DOMAIN,
-                local_identity: configuration.local_clock_identity,
-                parent_identity: configuration.parent_clock_identity,
-                interface_index: interface.index,
-                provider_incarnation: incarnation,
-                receive_calibration_nanoseconds: 0,
-                transmit_calibration_nanoseconds: 0,
-            },
-            time.clone(),
-            configuration.clock_transport.clone(),
-        )
-        .await?;
+        let (mut media, time) = match settings {
+            Some(settings) => {
+                let (media, time) = Media::open(settings, &configuration, interface.index).await?;
+                (Some(media), time)
+            }
+            None => (None, Monotonic::new(MEDIA_OFF_INCARNATION)),
+        };
         let sockets =
             ControlSockets::bind(configuration.address, configuration.status_publication).await?;
-        let pool = MediaPool::reserve(
-            configuration.address,
-            time.now(),
-            configuration.profile.transmit_flows * 2,
-        )
-        .await?;
-        let generations = Generations::start(issuer);
-        let source =
-            source::Runtime::new(pool, generations, capture, configuration.profile.transmit_flows)
-                .await?;
-        let receiver_discovery =
-            receiver::Discovery::new(configuration.address, interface.index, time.clone());
-        let receive = receive_runtime::Runtime::new(
-            configuration.address,
-            playback,
-            time.clone(),
-            incarnation,
-            configuration.profile,
-        )
-        .await?;
         let monitoring = Manager::new(
             configuration.identity,
             configuration.name.clone(),
@@ -305,7 +200,7 @@ impl Server {
             (Channel::Control, sockets.control.clone()),
             (Channel::Source, sockets.source.clone()),
         ] {
-            let owner = Arc::new(AtomicU64::new(incarnation));
+            let owner = Arc::new(AtomicU64::new(time.incarnation()));
             let time = time.clone();
             let sender = sender.clone();
             readers.spawn(async move {
@@ -313,60 +208,26 @@ impl Server {
             });
         }
 
-        for (index, slot) in source.pool.slots.iter().enumerate() {
-            let channel = Channel::SourceMedia(index);
-            let socket = slot.socket.clone();
-            let owner = slot.owner.clone();
-            let time = time.clone();
-            let sender = sender.clone();
-            readers.spawn(async move {
-                (channel, sockets::receive(socket, channel, owner, time, sender).await)
-            });
-        }
-
-        for (index, slot) in receive.media_slots().enumerate() {
-            let channel = Channel::ReceiveMedia(index);
-            let socket = slot.socket.clone();
-            let owner = slot.owner.clone();
-            let time = time.clone();
-            let sender = sender.clone();
-            readers.spawn(async move {
-                (channel, sockets::receive(socket, channel, owner, time, sender).await)
-            });
+        if let Some(media) = &media {
+            media.spawn_readers(&mut readers, &time, &sender);
         }
 
         drop(sender);
-        let eligible_at = source
-            .pool
-            .next_available()
-            .into_iter()
-            .chain(receive.next_available_port())
-            .max()
-            .context("endpoint media port pools have no initial availability")?;
-        let startup_timeout_microseconds =
-            eligible_at.saturating_sub(time.now()).div_ceil(1_000) + 5_000_000;
-        service.send(&format!(
-            "STATUS=Waiting for initial media port reuse quarantine before publishing the endpoint\nEXTEND_TIMEOUT_USEC={startup_timeout_microseconds}"
-        ))?;
-        let eligibility_deadline = time.instant(eligible_at)?;
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(eligibility_deadline) => break,
-                result = clock.changed() => result?,
-                result = interface_observer.changed() => {
-                    result?;
-                    bail!("endpoint interface changed during initial media port quarantine");
-                }
-            }
+
+        if let Some(media) = &mut media {
+            media.settle(&service, &time, &mut interface_observer).await?;
         }
-        let publication = Publication::start(
-            &endpoint,
-            configuration.address,
-            configuration.identity,
-            address(&sockets.routing)?.port(),
-            address(&sockets.monitoring)?.port(),
-            address(&sockets.source)?.port(),
-        )
+
+        let publication = Publication::start(Advertisement {
+            address: configuration.address,
+            endpoint: &endpoint,
+            identity: configuration.identity,
+            manufacturer: &configuration.manufacturer,
+            model: &configuration.model,
+            monitoring_port: address(&sockets.monitoring)?.port(),
+            routing_port: address(&sockets.routing)?.port(),
+            source_port: address(&sockets.source)?.port(),
+        })
         .await?;
         let mut counters = CounterProvider::new(configuration.interface.clone());
         counters.measure(time.now())?;
@@ -379,26 +240,46 @@ impl Server {
         };
 
         Ok(Self {
+            clock_identity: configuration.clock_identity(interface.hardware_address),
             configuration,
-            audio,
-            service,
-            time,
+            counters: Some(counters),
+            datagrams,
             endpoint,
             interface,
             interface_observer,
-            clock,
-            source,
-            receiver_discovery,
-            receive,
-            sockets,
+            media,
             monitoring,
+            pending_status: VecDeque::new(),
             publication,
             readers,
-            datagrams,
-            pending_status: VecDeque::new(),
-            counters: Some(counters),
+            service,
+            sockets,
             status_job: None,
             summary,
+            time,
+        })
+    }
+
+    pub fn canceled() -> Result<Summary> {
+        Service::open()?.send(
+            "STOPPING=1\nSTATUS=Endpoint initialization canceled before discovery publication",
+        )?;
+        Ok(Summary {
+            initialization_canceled: true,
+            ..Summary::default()
+        })
+    }
+
+    pub fn description(&self) -> Result<Description> {
+        Ok(Description {
+            hardware_address: self.interface.hardware_address,
+            name: self.endpoint.name.clone(),
+            ports: [
+                address(&self.sockets.routing)?.port(),
+                address(&self.sockets.monitoring)?.port(),
+                address(&self.sockets.control)?.port(),
+                address(&self.sockets.source)?.port(),
+            ],
         })
     }
 
@@ -409,8 +290,10 @@ impl Server {
                     reply(&self.sockets.routing, datagram.peer, &answer.bytes)?;
                     self.summary.routing_replies += 1;
 
-                    if answer.routes_changed {
-                        self.receiver_discovery.select(&self.endpoint)?;
+                    if answer.routes_changed
+                        && let Some(media) = &mut self.media
+                    {
+                        media.routes_changed(&self.endpoint)?;
                     }
                 }
             }
@@ -442,29 +325,22 @@ impl Server {
                 self.pending_status.insert(position, pending);
             }
             Channel::Source => {
-                if let Some(response) =
-                    self.source.request(&mut self.endpoint, &datagram, self.time.now())?
-                {
-                    reply(&self.sockets.source, response.peer, &response.bytes)?;
+                let response = match &mut self.media {
+                    Some(media) => media.request(&mut self.endpoint, &datagram, self.time.now())?,
+                    None => {
+                        refuse(&self.endpoint, &datagram.bytes)?.map(|bytes| (datagram.peer, bytes))
+                    }
+                };
+
+                if let Some((peer, bytes)) = response {
+                    reply(&self.sockets.source, peer, &bytes)?;
                     self.summary.source_replies += 1;
                 }
             }
-            Channel::SourceMedia(index) => {
-                self.source.keepalive(
-                    &self.endpoint,
-                    index,
-                    &datagram,
-                    self.clock.current().as_ref(),
-                    self.time.now(),
-                )?;
-            }
-            Channel::ReceiveMedia(index) => {
-                self.receive.media(
-                    index,
-                    &datagram,
-                    self.clock.current().as_ref(),
-                    &mut self.endpoint,
-                )?;
+            Channel::SourceMedia(_) | Channel::ReceiveMedia(_) => {
+                if let Some(media) = &mut self.media {
+                    media.packet(&mut self.endpoint, &datagram, self.time.now())?;
+                }
             }
         }
 
@@ -490,13 +366,16 @@ impl Server {
         self.status_job.take();
         self.counters = Some(observation.provider);
         let statistics = observation.statistics?;
-        let snapshot = self.clock.current().snapshot(self.time.now())?;
+        let snapshot = match &self.media {
+            Some(media) => media.clock(self.time.now())?,
+            None => unfollowed_clock(),
+        };
         let context = StatusContext {
             interface: &self.interface,
             clock: &snapshot,
-            local_clock_identity: self.configuration.local_clock_identity,
-            manufacturer: monitoring::MANUFACTURER,
-            model: monitoring::MODEL,
+            local_clock_identity: self.clock_identity,
+            manufacturer: &self.configuration.manufacturer,
+            model: &self.configuration.model,
             statistics: statistics.as_ref(),
             software_version: SOFTWARE_VERSION,
         };
@@ -526,74 +405,34 @@ impl Server {
         Ok(())
     }
 
-    fn audio_event(&mut self, event: crate::audio::Event) -> Result<()> {
-        eprintln!("native audio interrupted: {}", serde_json::to_string(&event)?);
-        self.source.suspend(&mut self.endpoint)?;
-        self.receive.suspend_output(&mut self.endpoint, &event.fault.to_string())?;
-        self.summary.media_failures += 1;
-        self.audio.as_mut().context("native audio provider disappeared")?.recover(event)?;
-        eprintln!(
-            "native audio recovery armed; media requires fresh capture and output consumption"
-        );
-        Ok(())
-    }
-
     async fn serve(&mut self, stopped: impl std::future::Future<Output = ()>) -> Result<()> {
         let monitor = self.publication.daemon.monitor()?;
-        let mut media_deadline = Deadline::new(self.time.clone())?;
-        let mut receive_deadline = Deadline::new(self.time.clone())?;
         let mut status_deadline = Deadline::new(self.time.clone())?;
         tokio::pin!(stopped);
-        let clock = self.clock.current().snapshot(self.time.now())?;
-        self.service.ready(clock.usable, &clock.reason)?;
+        let status = match &self.media {
+            Some(media) => media.status(self.time.now())?,
+            None => MEDIA_OFF_STATUS.to_owned(),
+        };
+        self.service.ready(status)?;
 
         loop {
-            if let Some(event) = self.audio.as_ref().and_then(crate::audio::Engine::pending_event) {
-                self.audio_event(event)?;
+            if let Some(media) = &mut self.media
+                && media.interrupted(&mut self.endpoint)?
+            {
                 continue;
             }
 
             let preparation_started = self.summary.scheduling.start(&self.time)?;
-
-            if let Err(error) = self.receive.synchronize(
-                &mut self.endpoint,
-                &self.receiver_discovery.candidates(),
-                self.clock.current().as_ref(),
-            ) {
-                self.receive.summary.unavailable.push(format!("{error:#}"));
-                eprintln!("receiver reconciliation failed: {error:#}");
-            }
-
-            let receive_due = match self.receive.deadline(self.clock.current().as_ref()) {
-                Ok(due) => due,
-                Err(error) => {
-                    self.receive.retire(&mut self.endpoint, &format!("{error:#}"))?;
-                    None
-                }
+            let next_deadline = match &mut self.media {
+                Some(media) => media.prepare(&mut self.endpoint, &self.time)?,
+                None => None,
             };
-            receive_deadline.arm(receive_due)?;
-            let due = match self.source.deadline(
-                &mut self.endpoint,
-                self.clock.current().as_ref(),
-                self.time.now(),
-            ) {
-                Ok(due) => due,
-                Err(error) => {
-                    eprintln!("source output suspended: {error:#}");
-                    self.summary.media_failures += 1;
-                    self.source.suspend(&mut self.endpoint)?;
-                    None
-                }
-            };
-            media_deadline.arm(due)?;
             let status_due = self
                 .pending_status
                 .front()
                 .filter(|_| self.status_job.is_none())
                 .map(|pending| pending.due);
             status_deadline.arm(status_due)?;
-
-            let next_deadline = receive_due.into_iter().chain(due).min();
             self.summary.scheduling.finish(
                 "preparation",
                 preparation_started,
@@ -601,7 +440,6 @@ impl Server {
                 next_deadline,
             )?;
 
-            let selected_clock = self.clock.current();
             let observations = self.summary.scheduling.clone();
             let observation_time = self.time.clone();
             let continuing = observations.task("selection_poll", &observation_time, next_deadline, async {
@@ -610,94 +448,21 @@ impl Server {
             tokio::select! {
                 biased;
                 _ = &mut stopped => return Ok(false),
-                event = observations.poll("audio_event_poll", &observation_time, next_deadline, async {
-                    match &self.audio {
-                        Some(audio) => audio.next_event().await,
+                turn = async {
+                    match &mut self.media {
+                        Some(media) => media.turn(
+                            &mut self.endpoint,
+                            &observation_time,
+                            &observations,
+                            next_deadline,
+                            &mut self.service,
+                            &self.sockets.source,
+                            &mut self.summary.source_replies,
+                        ).await,
                         None => std::future::pending().await,
                     }
-                }) => {
-                    let event = event?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "audio_event_handler";
-                    self.audio_event(event)?;
-                }
-                result = observations.poll("receive_deadline_poll", &observation_time, receive_due, receive_deadline.expired()), if receive_due.is_some() => {
-                    let result = result?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "receive_dispatch_handler";
-                    result?;
-                    let lateness = self.time.now().saturating_sub(receive_due.unwrap());
-                    self.summary.maximum_receive_deadline_lateness_nanoseconds =
-                        self.summary.maximum_receive_deadline_lateness_nanoseconds.max(lateness);
-
-                    if let Err(error) = self.receive.dispatch(&mut self.endpoint, self.clock.current().as_ref()) {
-                        eprintln!("receive output suspended: {error:#}");
-                        if let Some(event) = self.audio.as_ref().and_then(crate::audio::Engine::pending_event) {
-                            self.audio_event(event)?;
-                        } else {
-                            self.receive.retire(&mut self.endpoint, &format!("{error:#}"))?;
-                        }
-                    }
-                }
-                result = observations.poll("source_deadline_poll", &observation_time, due, media_deadline.expired()), if due.is_some() => {
-                    let result = result?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "source_dispatch_handler";
-                    result?;
-
-                    if let Err(error) = self.source.send(&mut self.endpoint, self.clock.current().as_ref(), &self.time) {
-                        eprintln!("source output suspended: {error:#}");
-                        self.summary.media_failures += 1;
-                        self.source.suspend(&mut self.endpoint)?;
-                    }
-                }
-                result = observations.poll("clock_observation_poll", &observation_time, next_deadline, self.clock.changed()) => {
-                    let result = result?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "clock_observation_handler";
-                    result?;
-                    let clock = self.clock.current().snapshot(self.time.now())?;
-                    self.service.status(clock.usable, &clock.reason)?;
-                }
-                result = observations.poll("discovery_poll", &observation_time, next_deadline, self.receiver_discovery.changed()) => {
-                    let result = result?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "discovery_handler";
-                    result?;
-                }
-                event = observations.poll("receive_event_poll", &observation_time, next_deadline, self.receive.next_event()) => {
-                    let event = event?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "receive_event_handler";
-                    match event {
-                        Ok(event) => {
-                            if let Err(error) = self.receive.event(event, &mut self.endpoint) {
-                                self.receive.summary.unavailable.push(format!("{error:#}"));
-                                eprintln!("receive control event failed: {error:#}");
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(event) = self.audio.as_ref().and_then(crate::audio::Engine::pending_event) {
-                                self.audio_event(event)?;
-                            } else {
-                                self.receive.retire(&mut self.endpoint, &format!("receive provider failed: {error:#}"))?;
-                                return Err(error);
-                            }
-                        }
-                    }
-                }
-                result = observations.poll("source_event_poll", &observation_time, next_deadline, self.source.next_event(&mut self.endpoint, &self.time, selected_clock.as_ref())) => {
-                    let result = result?;
-                    handler_started = super::scheduling::Started::wall(&observation_time);
-                    operation = "source_event_handler";
-                    match result {
-                        Ok(Some(response)) => {
-                            reply(&self.sockets.source, response.peer, &response.bytes)?;
-                            self.summary.source_replies += 1;
-                        }
-                        Ok(None) => {}
-                        Err(error) => eprintln!("source worker failed: {error:#}"),
-                    }
+                } => {
+                    (operation, handler_started) = turn?;
                 }
                 datagram = observations.poll("datagram_poll", &observation_time, next_deadline, self.datagrams.recv()) => {
                     let datagram = datagram?;
@@ -753,7 +518,11 @@ impl Server {
                 }
                 result = observations.poll("interface_poll", &observation_time, next_deadline, self.interface_observer.changed()) => {
                     let observed = result??;
-                    self.source.suspend(&mut self.endpoint)?;
+
+                    if let Some(media) = &mut self.media {
+                        media.suspend_source(&mut self.endpoint)?;
+                    }
+
                     bail!("selected network interface changed from {:?} to {observed:?}; endpoint identity must be re-established", self.interface);
                 }
                 reader = observations.poll("reader_poll", &observation_time, next_deadline, self.readers.join_next()) => {
@@ -763,17 +532,9 @@ impl Server {
                     let (channel, result) = reader.context("endpoint socket readers stopped")??;
                     let reason = result.err().map_or_else(|| "reader stopped".to_owned(), |error| format!("{error:#}"));
 
-                    match channel {
-                        Channel::SourceMedia(index) => {
-                            self.source.failed_port(&mut self.endpoint, index, &reason)?;
-                            self.summary.media_failures += 1;
-                            eprintln!("source media port retired: {reason}");
-                        }
-                        Channel::ReceiveMedia(index) => {
-                            self.receive.failed_port(&mut self.endpoint, index, &format!("receive media port failed: {reason}"))?;
-                            self.summary.media_failures += 1;
-                        }
-                        _ => bail!("endpoint {channel:?} provider failed: {reason}"),
+                    match &mut self.media {
+                        Some(media) => media.reader_failed(&mut self.endpoint, channel, &reason)?,
+                        None => bail!("endpoint {channel:?} provider failed: {reason}"),
                     }
                 }
             }
@@ -806,49 +567,23 @@ impl Server {
             job.await??;
         }
 
-        self.summary.submitted_packets = self.source.summary.submitted_packets;
-        self.summary.maximum_submission_lateness_nanoseconds =
-            self.source.summary.maximum_submission_lateness_nanoseconds;
-        let final_clock = self.clock.current().snapshot(self.time.now());
-        self.summary.receiver_candidates = self.receiver_discovery.candidates();
-        self.summary.receiver_unavailable = self.receiver_discovery.unavailable();
-        let source = self.source.close(&mut self.endpoint, self.time.now()).await;
-        let receive = self.receive.close(&mut self.endpoint).await;
-        let discovery = self.receiver_discovery.close().await;
-        let clock = self.clock.close().await;
+        let media = match self.media.take() {
+            Some(media) => Some(media.close(&mut self.endpoint, &self.time).await),
+            None => None,
+        };
         let publication = self.publication.stop().await;
         self.summary.final_endpoint = Some(self.endpoint);
-        self.summary.audio = self.audio.take().map(crate::audio::Engine::close).transpose()?;
-        let source = source?;
-        self.summary.media_failures += source.failures;
-        self.summary.source = Some(source);
-        self.summary.receive = Some(receive?);
-        discovery?;
-        let clock = clock?;
-        self.summary.maximum_clock_observation_nanoseconds = clock.maximum_observation_nanoseconds;
-        self.summary.clock_mapping = clock.mapping;
+        self.summary.media = media.transpose()?;
         publication?;
-        self.summary.final_clock = Some(final_clock?);
         Ok(self.summary)
     }
-}
 
-pub async fn run(
-    configuration: Configuration,
-    stopped: impl std::future::Future<Output = ()>,
-) -> Result<Summary> {
-    tokio::pin!(stopped);
-    let mut server = tokio::select! {
-        started = Server::start(configuration) => started?,
-        _ = &mut stopped => {
-            super::service::Service::open()?.send("STOPPING=1\nSTATUS=Endpoint initialization canceled before discovery publication")?;
-            return Ok(Summary { initialization_canceled: true, ..Summary::default() });
-        }
-    };
-    let result = server.serve(stopped).await;
-    let notification = server.service.stopping(result.as_ref().err());
-    let summary = server.close().await;
-    result?;
-    notification?;
-    summary
+    pub async fn run(mut self, stopped: impl std::future::Future<Output = ()>) -> Result<Summary> {
+        let result = self.serve(stopped).await;
+        let notification = self.service.stopping(result.as_ref().err());
+        let summary = self.close().await;
+        result?;
+        notification?;
+        summary
+    }
 }

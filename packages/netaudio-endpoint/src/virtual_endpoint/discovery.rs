@@ -1,14 +1,9 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use anyhow::{Result, bail};
 use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon};
-use netaudio_core::native_audio::endpoint_control::Endpoint;
-use netaudio_core::native_audio::endpoint_control::monitoring::Identity;
 
 use crate::advertisement::Advertisement;
-
-const MANUFACTURER: &str = "NetAudio";
-const MODEL: &str = "Virtual";
 
 pub struct Publication {
     pub daemon: ServiceDaemon,
@@ -16,29 +11,12 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub async fn start(
-        endpoint: &Endpoint,
-        address: Ipv4Addr,
-        identity: Identity,
-        routing_port: u16,
-        monitoring_port: u16,
-        source_port: u16,
-    ) -> Result<Self> {
+    pub async fn start(advertisement: Advertisement<'_>) -> Result<Self> {
         let daemon = super::platform::spawn_background(|| Ok(ServiceDaemon::new()?)).await??;
         daemon.disable_interface(IfKind::All)?;
-        daemon.enable_interface(IfKind::Addr(IpAddr::V4(address)))?;
+        daemon.enable_interface(IfKind::Addr(IpAddr::V4(advertisement.address)))?;
         daemon.set_ip_check_interval(0)?;
-        let services = Advertisement {
-            address,
-            endpoint,
-            identity,
-            manufacturer: MANUFACTURER,
-            model: MODEL,
-            monitoring_port,
-            routing_port,
-            source_port,
-        }
-        .services()?;
+        let services = advertisement.services()?;
         let mut publication = Self {
             daemon,
             names: Vec::new(),
