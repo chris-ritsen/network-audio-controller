@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use crate::protocol::NetaudioProtocol;
+use crate::protocol::{known_arc_protocol, NetaudioProtocol};
 use serde::Serialize;
 
 use super::domain::NamedDomain;
 use super::endpoint_control::ARC_REVISION;
-use super::source_control::{Error, REFERENCE_REVISION};
+use super::source_control::Error;
 
 const TEXT_REVISION: u16 = 2;
 const MAXIMUM_ENCODINGS: usize = 8;
@@ -261,8 +261,18 @@ fn routing_revision(value: &[u8]) -> Result<u16, Error> {
     Ok((major << ROUTING_MAJOR_SHIFT) | (minor << ROUTING_MINOR_SHIFT) | patch)
 }
 
+fn router_version(value: &[u8]) -> Result<[u16; 3], Error> {
+    let digits = value
+        .iter()
+        .rposition(|byte| !byte.is_ascii_alphabetic())
+        .map_or(0, |index| index + 1);
+
+    version(&value[..digits])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Routing {
+    pub advertised_revision: u16,
     pub current_revision: u16,
     pub minimum_revision: u16,
     pub router_version: [u16; 3],
@@ -273,9 +283,13 @@ impl Routing {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let entries = text_entries(bytes)?;
         let fields = Fields::new(&entries, ROUTING_FIELDS)?;
-        let current_revision = routing_revision(fields.required(ROUTING_CURRENT_VERSION_KEY)?)?;
-        let minimum_revision = routing_revision(fields.required(ROUTING_MINIMUM_VERSION_KEY)?)?;
-        let router_version = version(fields.required(ROUTER_VERSION_KEY)?)?;
+        let advertised_revision = routing_revision(fields.required(ROUTING_CURRENT_VERSION_KEY)?)?;
+        let minimum_revision = fields
+            .optional(ROUTING_MINIMUM_VERSION_KEY)?
+            .map(routing_revision)
+            .transpose()?
+            .unwrap_or(0);
+        let router_version = router_version(fields.required(ROUTER_VERSION_KEY)?)?;
 
         if router_version[0] == 0
             || router_version[0] > u16::from(u8::MAX)
@@ -286,11 +300,13 @@ impl Routing {
             ));
         }
 
-        if minimum_revision > current_revision {
+        if minimum_revision > advertised_revision {
             return Err(Error(
                 "routing minimum exceeds the current advertised revision",
             ));
         }
+
+        let current_revision = known_arc_protocol(advertised_revision);
 
         if ![ARC_REVISION, NetaudioProtocol::Arc2729 as u16].contains(&current_revision) {
             return Err(Error(
@@ -299,6 +315,7 @@ impl Routing {
         }
 
         Ok(Self {
+            advertised_revision,
             current_revision,
             minimum_revision,
             router_version,
@@ -313,6 +330,7 @@ pub struct Source {
     pub preferred_encoding: u16,
     pub encodings: Vec<u16>,
     pub channel_identifier: u16,
+    pub control_revision: u16,
     pub slot_capacity: u16,
     pub interface_count: u16,
     pub packetization: Packetization,
@@ -332,9 +350,15 @@ impl Source {
             ));
         }
 
-        let revision = std::str::from_utf8(fields.required(b"dbcp1")?)
+        let revision = match fields.optional(b"dbcp1")? {
+            Some(revision) => revision,
+            None => fields
+                .optional(b"dbcp")?
+                .ok_or(Error("source TXT advertises no control revision"))?,
+        };
+        let revision = std::str::from_utf8(revision)
             .map_err(|_| Error("source control revision is not ASCII"))?;
-        let revision = if let Some(hexadecimal) = revision.strip_prefix("0x") {
+        let control_revision = if let Some(hexadecimal) = revision.strip_prefix("0x") {
             if hexadecimal.len() != 4 || !hexadecimal.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(Error(
                     "source control revision is not a complete hexadecimal u16",
@@ -346,12 +370,6 @@ impl Source {
         } else {
             decimal(revision.as_bytes())?
         };
-
-        if revision != REFERENCE_REVISION {
-            return Err(Error(
-                "source control revision has no implemented allocation contract",
-            ));
-        }
 
         if fields.entry(b"at2").is_none() && fields.entry(b"at3").is_some() {
             return Err(Error("source does not support native-v2 transport"));
@@ -389,12 +407,17 @@ impl Source {
             return Err(Error("source rate must be positive"));
         }
 
-        let preferred = fields.number::<u16>(b"en")?;
         let encodings = fields
             .required(b"enc")?
             .split(|byte| *byte == b' ')
             .map(decimal::<u16>)
             .collect::<Result<Vec<_>, _>>()?;
+        let preferred = match fields.optional(b"en")? {
+            Some(preferred) => decimal::<u16>(preferred)?,
+            None => *encodings
+                .first()
+                .ok_or(Error("source advertises no encoding"))?,
+        };
         let unique: BTreeSet<_> = encodings.iter().copied().collect();
 
         if encodings.len() > MAXIMUM_ENCODINGS
@@ -472,6 +495,7 @@ impl Source {
             preferred_encoding: preferred,
             encodings,
             channel_identifier,
+            control_revision,
             slot_capacity,
             interface_count,
             packetization,
