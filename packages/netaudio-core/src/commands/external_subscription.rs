@@ -8,8 +8,11 @@ pub const EXTERNAL_RTP_DEFAULT_PORT: u16 = 4321;
 
 const EXTERNAL_SUBSCRIPTION_PROTOCOL_CAP: u16 = 0x2809;
 const DESTINATION_DESCRIPTOR_SIZE: usize = 8;
-const IDENTITY_DESCRIPTOR_SIZE: usize = 0x1C;
-const BITMAP_FIXED_HEADER_SIZE: usize = 0x14;
+const IDENTITY_DESCRIPTOR_SIZE: usize = 32;
+const PACKET_HEADER_SIZE: usize = 8;
+const POINTER_TABLE_OFFSET: usize = RECORD_OFFSET + 18;
+const RECORD_OFFSET: usize = 16;
+const STATUS_DESCRIPTOR_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalRtpDestination {
@@ -66,7 +69,7 @@ fn identity_descriptor(
         return Err(NetaudioError::InvalidFlowIdentity);
     }
     let mut descriptor = [0u8; IDENTITY_DESCRIPTOR_SIZE];
-    descriptor[0] = 0x0E;
+    descriptor[0] = 0x10;
     descriptor[2..4].copy_from_slice(&0x000Bu16.to_be_bytes());
     descriptor[4..8].copy_from_slice(&identity.source_address.octets());
     descriptor[8..16].copy_from_slice(&identity.session_id.to_be_bytes());
@@ -112,78 +115,80 @@ fn validate_mapping(specification: &ExternalReceiverSubscription<'_>) -> Result<
     Ok(())
 }
 
-fn build_bitmap_payload(
+fn write_word(payload: &mut [u8], packet_offset: usize, value: u16) {
+    let offset = packet_offset - PACKET_HEADER_SIZE;
+    payload[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+fn build_record_payload(
     specification: &ExternalReceiverSubscription<'_>,
     destinations: &[[u8; DESTINATION_DESCRIPTOR_SIZE]],
     identity: &[u8; IDENTITY_DESCRIPTOR_SIZE],
 ) -> Result<Vec<u8>, NetaudioError> {
     let slot_count = usize::from(specification.advertised_flow_slot_count);
-    let pointer_count = destinations
-        .len()
-        .checked_add(slot_count)
-        .ok_or(NetaudioError::PacketTooLarge)?;
-    let header_size = BITMAP_FIXED_HEADER_SIZE
-        .checked_add(
-            pointer_count
-                .checked_mul(2)
-                .ok_or(NetaudioError::PacketTooLarge)?,
-        )
-        .ok_or(NetaudioError::PacketTooLarge)?;
     let maximum_receiver_id = specification
         .receiver_channel_ids
         .iter()
         .copied()
         .max()
         .ok_or(NetaudioError::InvalidReceiverMapping)?;
-    let bitmap_word_count = maximum_receiver_id
-        .checked_add(15)
-        .ok_or(NetaudioError::PacketTooLarge)?
-        / 16;
-    let bitmap_size = usize::from(bitmap_word_count)
-        .checked_mul(2)
+    let bitmap_word_count = maximum_receiver_id.div_ceil(16);
+    let bitmap_size = usize::from(bitmap_word_count) * 2;
+    let pointer_count = destinations.len() + slot_count + 1;
+    let bitmaps_offset = POINTER_TABLE_OFFSET + pointer_count * 2;
+    let bitmaps_end = slot_count
+        .checked_mul(bitmap_size)
+        .and_then(|size| size.checked_add(bitmaps_offset))
         .ok_or(NetaudioError::PacketTooLarge)?;
-    let bitmaps_size = bitmap_size
-        .checked_mul(slot_count)
-        .ok_or(NetaudioError::PacketTooLarge)?;
-    let destination_bytes = destinations
-        .len()
-        .checked_mul(DESTINATION_DESCRIPTOR_SIZE)
-        .ok_or(NetaudioError::PacketTooLarge)?;
-    let total_size = header_size
-        .checked_add(destination_bytes)
-        .and_then(|size| size.checked_add(IDENTITY_DESCRIPTOR_SIZE))
-        .and_then(|size| size.checked_add(bitmaps_size))
-        .ok_or(NetaudioError::PacketTooLarge)?;
-    checked_pointer(total_size)?;
+    checked_pointer(bitmaps_end)?;
+    let status_offset = bitmaps_end.next_multiple_of(4);
+    let identity_offset = status_offset + STATUS_DESCRIPTOR_SIZE;
+    let destinations_offset = identity_offset + IDENTITY_DESCRIPTOR_SIZE;
+    let packet_size = destinations_offset + destinations.len() * DESTINATION_DESCRIPTOR_SIZE;
+    checked_pointer(packet_size)?;
 
-    let mut payload = vec![0u8; header_size];
-    payload[2..4].copy_from_slice(&0x0202u16.to_be_bytes());
-    payload[12..14].copy_from_slice(
-        &u16::try_from(destinations.len())
-            .map_err(|_| NetaudioError::PacketTooLarge)?
-            .to_be_bytes(),
+    let mut payload = vec![0u8; packet_size - PACKET_HEADER_SIZE];
+    write_word(&mut payload, 10, 0x0101);
+    write_word(&mut payload, 12, checked_pointer(RECORD_OFFSET)?);
+    write_word(&mut payload, RECORD_OFFSET + 2, 0x0202);
+    write_word(
+        &mut payload,
+        RECORD_OFFSET + 12,
+        checked_pointer(destinations.len())?,
     );
-    payload[14..16].copy_from_slice(&specification.advertised_flow_slot_count.to_be_bytes());
-    payload[16..18].copy_from_slice(&bitmap_word_count.to_be_bytes());
+    write_word(
+        &mut payload,
+        RECORD_OFFSET + 14,
+        specification.advertised_flow_slot_count,
+    );
+    write_word(&mut payload, RECORD_OFFSET + 16, bitmap_word_count);
 
-    let mut next_offset = header_size;
-    let mut pointer_offset = 0x12;
-    for destination in destinations {
-        payload[pointer_offset..pointer_offset + 2]
-            .copy_from_slice(&checked_pointer(next_offset)?.to_be_bytes());
+    let mut pointer_offset = POINTER_TABLE_OFFSET;
+    for (index, destination) in destinations.iter().enumerate() {
+        let destination_offset = destinations_offset + index * DESTINATION_DESCRIPTOR_SIZE;
+        write_word(
+            &mut payload,
+            pointer_offset,
+            checked_pointer(destination_offset)?,
+        );
         pointer_offset += 2;
-        next_offset = next_offset
-            .checked_add(DESTINATION_DESCRIPTOR_SIZE)
-            .ok_or(NetaudioError::PacketTooLarge)?;
-        payload.extend_from_slice(destination);
+        let start = destination_offset - PACKET_HEADER_SIZE;
+        payload[start..start + DESTINATION_DESCRIPTOR_SIZE].copy_from_slice(destination);
     }
-    payload.extend_from_slice(identity);
-    next_offset = header_size
-        .checked_add(destination_bytes)
-        .and_then(|size| size.checked_add(IDENTITY_DESCRIPTOR_SIZE))
-        .ok_or(NetaudioError::PacketTooLarge)?;
+    for slot_index in 0..slot_count {
+        write_word(
+            &mut payload,
+            pointer_offset,
+            checked_pointer(bitmaps_offset + slot_index * bitmap_size)?,
+        );
+        pointer_offset += 2;
+    }
+    write_word(
+        &mut payload,
+        pointer_offset,
+        checked_pointer(status_offset)?,
+    );
 
-    let mut bitmaps = vec![vec![0u16; usize::from(bitmap_word_count)]; slot_count];
     for (&receiver_id, &slot) in specification
         .receiver_channel_ids
         .iter()
@@ -192,23 +197,24 @@ fn build_bitmap_payload(
         if slot == 0 {
             continue;
         }
-        let zero_based_receiver = receiver_id - 1;
-        let word_index = usize::from(zero_based_receiver / 16);
-        let bit_index = zero_based_receiver % 16;
-        bitmaps[usize::from(slot - 1)][word_index] |= 1u16 << bit_index;
+        let zero_based_receiver = usize::from(receiver_id - 1);
+        let word_offset =
+            bitmaps_offset + usize::from(slot - 1) * bitmap_size + (zero_based_receiver / 16) * 2
+                - PACKET_HEADER_SIZE;
+        let word = u16::from_be_bytes([payload[word_offset], payload[word_offset + 1]])
+            | 1u16 << (zero_based_receiver % 16);
+        payload[word_offset..word_offset + 2].copy_from_slice(&word.to_be_bytes());
     }
-    for bitmap in bitmaps {
-        payload[pointer_offset..pointer_offset + 2]
-            .copy_from_slice(&checked_pointer(next_offset)?.to_be_bytes());
-        pointer_offset += 2;
-        for word in bitmap {
-            payload.extend_from_slice(&word.to_be_bytes());
-        }
-        next_offset = next_offset
-            .checked_add(bitmap_size)
-            .ok_or(NetaudioError::PacketTooLarge)?;
-    }
-    debug_assert_eq!(payload.len(), total_size);
+
+    write_word(&mut payload, status_offset + 4, 0x0800);
+    write_word(&mut payload, status_offset + 12, 3);
+    write_word(
+        &mut payload,
+        status_offset + 14,
+        checked_pointer(identity_offset)?,
+    );
+    let identity_start = identity_offset - PACKET_HEADER_SIZE;
+    payload[identity_start..identity_start + IDENTITY_DESCRIPTOR_SIZE].copy_from_slice(identity);
     Ok(payload)
 }
 
@@ -223,7 +229,7 @@ pub fn build_external_receiver_subscription(
     validate_mapping(specification)?;
     let destinations = validated_destinations(specification)?;
     let identity = identity_descriptor(specification.flow_identity, specification.clock_offset)?;
-    let payload = build_bitmap_payload(specification, &destinations, &identity)?;
+    let payload = build_record_payload(specification, &destinations, &identity)?;
     build_control_packet_for_protocol(
         specification
             .device_protocol
