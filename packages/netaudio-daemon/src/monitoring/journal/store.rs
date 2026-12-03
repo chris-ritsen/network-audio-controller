@@ -13,19 +13,28 @@ use std::time::{Duration, Instant};
 mod compaction;
 mod compression;
 mod index;
+mod memory;
 pub mod retention;
 
 const DATABASE_LAYOUT: &str = "2";
 const DATABASE_BUSY_DEADLINE: Duration = Duration::from_secs(2);
 const OWNERSHIP_RETRY: Duration = Duration::from_millis(100);
+const INVENTORY_TABLES: &[(&str, &str)] = &[
+    (
+        "devices",
+        "identity TEXT PRIMARY KEY, seen_at TEXT, record TEXT NOT NULL",
+    ),
+    (
+        "native_wireless_devices",
+        "mac TEXT PRIMARY KEY, record TEXT NOT NULL",
+    ),
+];
 const NEXT_SEQUENCE_KEY: &str = "next_sequence";
 const STOPPED_AT_KEY: &str = "stopped_at";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS layout (layout TEXT NOT NULL, saved_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, event TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS gaps (stopped_at TEXT NOT NULL, started_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS devices (identity TEXT PRIMARY KEY, seen_at TEXT, record TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS native_wireless_devices (mac TEXT PRIMARY KEY, record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS native_journal_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS native_journal_gap_reasons (
     stopped_at TEXT NOT NULL,
@@ -127,13 +136,25 @@ impl JournalDatabase {
             }
         }
 
-        let mut connection = Connection::open(path)?;
+        let (mut connection, saved) = if retention.memory {
+            let kept: Vec<&str> = INVENTORY_TABLES.iter().map(|(table, _)| *table).collect();
+            (memory::open(path, &kept)?, memory::INVENTORY)
+        } else {
+            (Connection::open(path)?, "main")
+        };
         connection.busy_timeout(DATABASE_BUSY_DEADLINE)?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(Some(saved), "journal_mode", "WAL")?;
+        connection.pragma_update(Some(saved), "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(SCHEMA)?;
+
+        for (table, columns) in INVENTORY_TABLES {
+            transaction.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {saved}.{table} ({columns})"
+            ))?;
+        }
+
         let layout: Option<(String, f64)> = transaction
             .query_row("SELECT layout, saved_at FROM layout", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))

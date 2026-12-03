@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::Duration;
 
 const BATCH: i64 = 500;
+pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_SIZE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const START_ALLOWANCE: Duration = Duration::from_secs(120);
 
@@ -11,6 +12,7 @@ const START_ALLOWANCE: Duration = Duration::from_secs(120);
 pub struct Retention {
     pub age: Option<Duration>,
     pub bytes: Option<u64>,
+    pub memory: bool,
 }
 
 impl Default for Retention {
@@ -18,12 +20,21 @@ impl Default for Retention {
         Self {
             age: None,
             bytes: Some(DEFAULT_SIZE_LIMIT_BYTES),
+            memory: false,
         }
     }
 }
 
 impl Retention {
     pub fn from_configuration(configuration: &toml::Table) -> Result<Self> {
+        let memory = match configuration
+            .get("event_journal_storage")
+            .map(toml::Value::as_str)
+        {
+            None | Some(Some("disk")) => false,
+            Some(Some("memory")) => true,
+            Some(_) => bail!("daemon.event_journal_storage must be \"disk\" or \"memory\""),
+        };
         let bytes = match configuration.get("event_journal_size_limit_megabytes") {
             Some(value) => {
                 let megabytes = value
@@ -32,8 +43,13 @@ impl Retention {
                     .context(
                         "daemon.event_journal_size_limit_megabytes must be a non-negative integer",
                     )?;
+                ensure!(
+                    megabytes != 0 || !memory,
+                    "daemon.event_journal_size_limit_megabytes must be positive when the journal is kept in memory"
+                );
                 (megabytes != 0).then(|| megabytes.saturating_mul(1024 * 1024))
             }
+            None if memory => Some(DEFAULT_MEMORY_LIMIT_BYTES),
             None => Some(DEFAULT_SIZE_LIMIT_BYTES),
         };
         let age = configuration
@@ -47,7 +63,7 @@ impl Retention {
                     .context("daemon.event_journal_age_limit_days must be a positive number")
             })
             .transpose()?;
-        Ok(Self { age, bytes })
+        Ok(Self { age, bytes, memory })
     }
 
     pub fn trim_at_start(&self, connection: &Connection) -> Result<usize> {
