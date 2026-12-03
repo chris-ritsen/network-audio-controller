@@ -49,9 +49,7 @@ pub fn initialize(transaction: &Transaction<'_>) -> Result<()> {
 
     while let Some(row) = rows.next()? {
         let sequence: i64 = row.get(0)?;
-        let raw: String = row.get(1)?;
-        let event: JournalEvent =
-            serde_json::from_str(&raw).context("invalid stored monitoring event")?;
+        let event: JournalEvent = super::compression::restored(row.get_ref(1)?)?;
         event.validate()?;
         ensure!(
             sequence > 0 && sequence as u64 == event.sequence,
@@ -160,9 +158,7 @@ pub fn page(
 
     while let Some(row) = rows.next()? {
         let sequence: i64 = row.get(0)?;
-        let raw: String = row.get(1)?;
-        let event: JournalEvent =
-            serde_json::from_str(&raw).context("invalid stored monitoring event")?;
+        let event: JournalEvent = super::compression::restored(row.get_ref(1)?)?;
         event.validate()?;
         ensure!(
             sequence > 0 && sequence as u64 == event.sequence,
