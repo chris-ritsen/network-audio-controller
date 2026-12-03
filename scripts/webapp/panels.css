@@ -32,6 +32,7 @@
     border: 1px dashed var(--line-strong);
     border-radius: var(--radius-small);
     font-size: 13px;
+    overflow-wrap: anywhere;
   }
 
   details > summary {
