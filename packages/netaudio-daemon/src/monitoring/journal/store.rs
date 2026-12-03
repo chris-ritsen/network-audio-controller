@@ -223,7 +223,11 @@ impl JournalDatabase {
         let next_sequence = next
             .map(|value| value.parse::<u64>())
             .transpose()?
-            .unwrap_or(maximum as u64 + 1);
+            .unwrap_or(if retention.memory {
+                now.timestamp_micros().unsigned_abs()
+            } else {
+                maximum as u64 + 1
+            });
         ensure!(
             next_sequence > maximum as u64 && next_sequence <= i64::MAX as u64,
             "invalid next event sequence"
