@@ -363,7 +363,7 @@ host = "localhost"
 port = 6379
 ```
 
-The daemon keeps its event journal under 1 GB by deleting the oldest
+The daemon keeps its event journal under 256 MB by deleting the oldest
 events as new ones are recorded. To change the size, or to also delete
 events older than a number of days, set either of these under `[daemon]`:
 
