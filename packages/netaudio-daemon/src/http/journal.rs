@@ -2,6 +2,7 @@ use super::{ApiError, RequestBody};
 use crate::devices::registry::DeviceRegistry;
 use crate::monitoring::journal::model::{EventFilter, EventKind, LifecyclePhase, OperationRequest};
 use crate::monitoring::journal::service::Journal;
+use crate::monitoring::journal::store::EventPage;
 use axum::extract::{RawQuery, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,13 +26,11 @@ pub fn router(journal: Arc<Journal>, registry: Arc<DeviceRegistry>) -> Router {
 async fn read(
     State(service): State<JournalService>,
     RawQuery(query): RawQuery,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<EventPage>, ApiError> {
     let arguments = query_arguments(query.as_deref().unwrap_or_default())?;
     let filter =
         EventFilter::parse(&arguments).map_err(|error| ApiError::invalid(error.to_string()))?;
-    Ok(Json(
-        serde_json::to_value(service.journal.page(filter).await?).map_err(anyhow::Error::from)?,
-    ))
+    Ok(Json(service.journal.page(filter).await?))
 }
 
 async fn issues(

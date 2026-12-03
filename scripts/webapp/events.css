@@ -5,6 +5,9 @@
     gap: 12px;
   }
 
+  .event-log-end {
+    height: 1px;
+  }
   .event-log-table-wrapper {
     max-height: min(58dvh, 720px);
   }

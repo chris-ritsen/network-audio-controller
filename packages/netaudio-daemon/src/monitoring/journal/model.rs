@@ -337,12 +337,12 @@ pub fn device_identity(snapshot: &Value) -> Result<String> {
 
 #[derive(Clone, Default)]
 pub struct EventFilter {
+    pub before_sequence: Option<u64>,
     pub device: Option<String>,
-    pub kind: Option<EventKind>,
+    pub kinds: Vec<EventKind>,
+    pub limit: Option<usize>,
     pub severity: Option<Severity>,
     pub since: Option<DateTime<Utc>>,
-    pub limit: Option<usize>,
-    pub before_sequence: Option<u64>,
 }
 
 impl EventFilter {
@@ -359,9 +359,11 @@ impl EventFilter {
                 })
                 .transpose()
         };
-        let kind = text("kind")?
-            .map(|value| serde_json::from_value(json!(value)))
-            .transpose()?;
+        let kinds = text("kind")?
+            .iter()
+            .flat_map(|value| value.split(','))
+            .map(|kind| serde_json::from_value(json!(kind)))
+            .collect::<Result<Vec<EventKind>, _>>()?;
         let severity = text("severity")?
             .map(|value| serde_json::from_value(json!(value)))
             .transpose()?;
@@ -402,12 +404,12 @@ impl EventFilter {
             "before_sequence must be a positive stored event sequence"
         );
         Ok(Self {
+            before_sequence,
             device: text("device")?,
-            kind,
+            kinds,
+            limit: count("limit")?.map(usize::try_from).transpose()?,
             severity,
             since,
-            limit: count("limit")?.map(usize::try_from).transpose()?,
-            before_sequence,
         })
     }
 }
