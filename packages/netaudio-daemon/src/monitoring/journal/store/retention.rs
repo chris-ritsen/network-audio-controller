@@ -22,8 +22,8 @@ impl Default for Retention {
     fn default() -> Self {
         Self {
             age: None,
-            bytes: Some(DEFAULT_SIZE_LIMIT_BYTES),
-            memory: false,
+            bytes: Some(DEFAULT_MEMORY_LIMIT_BYTES),
+            memory: true,
         }
     }
 }
@@ -34,8 +34,8 @@ impl Retention {
             .get("event_journal_storage")
             .map(toml::Value::as_str)
         {
-            None | Some(Some("disk")) => false,
-            Some(Some("memory")) => true,
+            Some(Some("disk")) => false,
+            None | Some(Some("memory")) => true,
             Some(_) => bail!("daemon.event_journal_storage must be \"disk\" or \"memory\""),
         };
         let bytes = match configuration.get("event_journal_size_limit_megabytes") {
