@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod compaction;
+mod compression;
 mod index;
 pub mod retention;
 
@@ -219,7 +220,8 @@ impl JournalDatabase {
         transaction.commit()?;
         compaction::initialize(&mut connection)?;
         let trimmed = retention.trim_at_start(&connection)?;
-        compaction::reclaim(&connection, trimmed != 0)?;
+        let compressed = compression::initialize(&mut connection)?;
+        compaction::reclaim(&connection, compressed || trimmed != 0)?;
         Ok(Self {
             _ownership: ownership,
             connection,
@@ -336,7 +338,7 @@ impl JournalDatabase {
             for event in &events {
                 insert.execute(params![
                     event.sequence as i64,
-                    serde_json::to_string(event)?
+                    compression::compressed(event)?
                 ])?;
                 index::insert(&transaction, event)?;
             }
@@ -370,14 +372,16 @@ impl JournalDatabase {
         let more = events.len() > limit;
         events.truncate(limit);
 
-        let recorded_since: Option<String> = self
+        let recorded_since = self
             .connection
             .query_row(
-                "SELECT json_extract(event, '$.timestamp') FROM events ORDER BY sequence LIMIT 1",
+                "SELECT event FROM events ORDER BY sequence LIMIT 1",
                 [],
-                |row| row.get(0),
+                |row| Ok(compression::restored::<JournalEvent>(row.get_ref(0)?)),
             )
-            .optional()?;
+            .optional()?
+            .transpose()?
+            .map(|event| event.timestamp);
         let mut statement = self.connection.prepare(
             "SELECT gaps.stopped_at, gaps.started_at, COALESCE(reason, 'daemon_stopped')
              FROM gaps LEFT JOIN native_journal_gap_reasons USING (stopped_at, started_at)
