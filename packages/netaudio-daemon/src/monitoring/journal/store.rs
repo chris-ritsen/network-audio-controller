@@ -219,8 +219,8 @@ impl JournalDatabase {
         issues::store::initialize(&transaction)?;
         transaction.commit()?;
         compaction::initialize(&mut connection)?;
-        let trimmed = retention.trim_at_start(&connection)?;
         let compressed = compression::initialize(&mut connection)?;
+        let trimmed = retention.trim_at_start(&connection)?;
         compaction::reclaim(&connection, compressed || trimmed != 0)?;
         Ok(Self {
             _ownership: ownership,
