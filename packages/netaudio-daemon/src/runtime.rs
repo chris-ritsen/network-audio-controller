@@ -175,6 +175,9 @@ pub async fn run(
         &configuration.event_journal_path()?,
         Arc::clone(&model),
         journal_limit,
+        crate::monitoring::journal::store::retention::Retention::from_configuration(
+            &configuration.daemon,
+        )?,
         crate::monitoring::journal::model::Thresholds::from_configuration(&configuration.daemon)?,
         if options.private {
             JOURNAL_OWNERSHIP_WAIT

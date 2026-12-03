@@ -1,6 +1,7 @@
 use super::model::{device_identity, EventFilter, JournalEvent, OperationRequest, Thresholds};
 use super::observe::Observer;
 use super::remembered;
+use super::store::retention::Retention;
 use super::store::{EventPage, JournalDatabase, Overview};
 use crate::events::{
     Event, DEVICE_DISCOVERED, DEVICE_REMOVED, DEVICE_UPDATED, SNAPSHOT, TELEMETRY_UPDATED,
@@ -114,12 +115,13 @@ impl Journal {
         path: &Path,
         model: Arc<ReadModel>,
         view_limit: usize,
+        retention: Retention,
         thresholds: Thresholds,
         ownership_wait: Duration,
     ) -> Result<(Arc<Self>, Worker)> {
         let path = path.to_owned();
         let (database, restored, remembered) = tokio::task::spawn_blocking(move || {
-            let mut database = JournalDatabase::open(&path, view_limit, ownership_wait)?;
+            let mut database = JournalDatabase::open(&path, view_limit, retention, ownership_wait)?;
             let restored = database.restore_issues()?;
             let remembered = remembered::Inventory::load(&database)?;
             Ok::<_, anyhow::Error>((database, restored, remembered))

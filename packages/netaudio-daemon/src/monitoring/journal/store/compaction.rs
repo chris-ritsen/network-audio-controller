@@ -99,7 +99,7 @@ pub fn initialize(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn reclaim(connection: &Connection) -> Result<()> {
+pub fn reclaim(connection: &Connection, trimmed: bool) -> Result<()> {
     let measure = |pragma: &str| {
         connection
             .query_row(pragma, [], |row| row.get::<_, i64>(0))
@@ -110,7 +110,7 @@ pub fn reclaim(connection: &Connection) -> Result<()> {
     let size = measure("PRAGMA page_size")?;
 
     if free.saturating_mul(size) < RECLAIM_MINIMUM_BYTES
-        || free.saturating_mul(RECLAIM_FRACTION) < pages
+        || (!trimmed && free.saturating_mul(RECLAIM_FRACTION) < pages)
     {
         return Ok(());
     }
