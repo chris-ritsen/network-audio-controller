@@ -363,6 +363,19 @@ host = "localhost"
 port = 6379
 ```
 
+The daemon keeps its event journal under 1 GB by deleting the oldest
+events as new ones are recorded. To change the size, or to also delete
+events older than a number of days, set either of these under `[daemon]`:
+
+```toml
+[daemon]
+event_journal_age_limit_days = 30
+event_journal_size_limit_megabytes = 2048
+```
+
+A size limit of 0 keeps every event. `event_history_limit` only sets how
+many events one read returns.
+
 The daemon follows this computer's JACK and PulseAudio audio only when
 `host_audio = true` is set under `[daemon]` and JACK or PulseAudio is
 installed.

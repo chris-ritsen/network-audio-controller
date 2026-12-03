@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod compaction;
 mod index;
+pub mod retention;
 
 const DATABASE_LAYOUT: &str = "2";
 const DATABASE_BUSY_DEADLINE: Duration = Duration::from_secs(2);
@@ -37,6 +38,7 @@ pub struct JournalDatabase {
     _ownership: File,
     connection: Connection,
     next_sequence: u64,
+    retention: retention::Retention,
     view_limit: usize,
     overview: Option<Arc<Overview>>,
 }
@@ -90,7 +92,12 @@ impl JournalDatabase {
         Ok(())
     }
 
-    pub fn open(path: &Path, view_limit: usize, ownership_wait: Duration) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        view_limit: usize,
+        retention: retention::Retention,
+        ownership_wait: Duration,
+    ) -> Result<Self> {
         ensure!(view_limit != 0, "event_history_limit must be positive");
 
         if let Some(parent) = path.parent() {
@@ -211,11 +218,13 @@ impl JournalDatabase {
         issues::store::initialize(&transaction)?;
         transaction.commit()?;
         compaction::initialize(&mut connection)?;
-        compaction::reclaim(&connection)?;
+        let trimmed = retention.trim_at_start(&connection)?;
+        compaction::reclaim(&connection, trimmed != 0)?;
         Ok(Self {
             _ownership: ownership,
             connection,
             next_sequence,
+            retention,
             view_limit,
             overview: None,
         })
@@ -342,6 +351,11 @@ impl JournalDatabase {
         transaction.commit()?;
         self.next_sequence = next;
         self.overview = None;
+
+        if let Err(error) = self.retention.trim(&self.connection) {
+            tracing::warn!(%error, "oldest journal events were not removed");
+        }
+
         Ok(events)
     }
 
