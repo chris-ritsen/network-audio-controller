@@ -376,6 +376,11 @@ event_journal_size_limit_megabytes = 2048
 A size limit of 0 keeps every event. `event_history_limit` only sets how
 many events one read returns.
 
+To keep the journal in memory and write none of it to disk, set
+`event_journal_storage = "memory"` under `[daemon]`. It then holds up to
+128 MB unless a size limit is set, starts empty each time the daemon
+starts, and removes a journal already saved on disk.
+
 The daemon follows this computer's JACK and PulseAudio audio only when
 `host_audio = true` is set under `[daemon]` and JACK or PulseAudio is
 installed.
