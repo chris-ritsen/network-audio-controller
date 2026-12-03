@@ -3,23 +3,57 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::time::Duration;
 
 const BATCH: i64 = 500;
+pub const EVENTS: Stored = Stored {
+    key: "event_storage",
+    row: "sequence",
+    table: "events",
+    value: "event",
+};
+pub const ISSUES: Stored = Stored {
+    key: "issue_storage",
+    row: "identifier",
+    table: "native_monitoring_issues",
+    value: "record",
+};
 const LEVEL: i32 = 3;
+pub const PAGE_BYTES: usize = 32 * 1024 * 1024;
 const START_ALLOWANCE: Duration = Duration::from_secs(120);
 const STORAGE: &str = "zstd";
-const STORAGE_KEY: &str = "event_storage";
+
+pub struct Stored {
+    key: &'static str,
+    row: &'static str,
+    table: &'static str,
+    value: &'static str,
+}
 
 pub fn compressed<T: Serialize>(event: &T) -> Result<Vec<u8>> {
     Ok(zstd::bulk::compress(&serde_json::to_vec(event)?, LEVEL)?)
 }
 
-pub fn initialize(connection: &mut Connection) -> Result<bool> {
+pub fn expanded(stored: ValueRef<'_>) -> Result<Cow<'_, [u8]>> {
+    match stored {
+        ValueRef::Blob(record) => Ok(Cow::Owned(zstd::stream::decode_all(record)?)),
+        ValueRef::Text(record) => Ok(Cow::Borrowed(record)),
+        _ => bail!("invalid stored monitoring record"),
+    }
+}
+
+pub fn initialize(connection: &mut Connection, stored: &Stored) -> Result<bool> {
+    let Stored {
+        key,
+        row,
+        table,
+        value,
+    } = stored;
     let storage: Option<String> = connection
         .query_row(
             "SELECT value FROM native_journal_state WHERE key = ?1",
-            [STORAGE_KEY],
+            [key],
             |row| row.get(0),
         )
         .optional()?;
@@ -40,10 +74,10 @@ pub fn initialize(connection: &mut Connection) -> Result<bool> {
         crate::runtime::extend_start_deadline(START_ALLOWANCE);
         let transaction = connection.transaction()?;
         let batch = {
-            let mut statement = transaction.prepare_cached(
-                "SELECT sequence, event FROM events
-                 WHERE sequence > ?1 AND typeof(event) = 'text' ORDER BY sequence LIMIT ?2",
-            )?;
+            let mut statement = transaction.prepare_cached(&format!(
+                "SELECT {row}, {value} FROM {table}
+                 WHERE {row} > ?1 AND typeof({value}) = 'text' ORDER BY {row} LIMIT ?2"
+            ))?;
             let rows = statement.query_map(params![position, BATCH], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -53,22 +87,22 @@ pub fn initialize(connection: &mut Connection) -> Result<bool> {
         if batch.is_empty() {
             transaction.execute(
                 "INSERT INTO native_journal_state VALUES (?1, ?2)",
-                params![STORAGE_KEY, STORAGE],
+                params![key, STORAGE],
             )?;
             transaction.commit()?;
             break;
         }
 
         {
-            let mut update =
-                transaction.prepare_cached("UPDATE events SET event = ?1 WHERE sequence = ?2")?;
+            let mut update = transaction
+                .prepare_cached(&format!("UPDATE {table} SET {value} = ?1 WHERE {row} = ?2"))?;
 
-            for (sequence, stored) in batch {
-                position = sequence;
+            for (identifier, stored) in batch {
+                position = identifier;
                 let record = zstd::bulk::compress(stored.as_bytes(), LEVEL)?;
                 released += stored.len().saturating_sub(record.len());
                 rewritten += 1;
-                update.execute(params![record, sequence])?;
+                update.execute(params![record, identifier])?;
             }
         }
 
@@ -77,9 +111,10 @@ pub fn initialize(connection: &mut Connection) -> Result<bool> {
 
     if rewritten != 0 {
         tracing::info!(
-            events = rewritten,
+            records = rewritten,
             bytes = released,
-            "stored journal events compressed"
+            table,
+            "stored journal records compressed"
         );
     }
 
@@ -87,10 +122,5 @@ pub fn initialize(connection: &mut Connection) -> Result<bool> {
 }
 
 pub fn restored<T: DeserializeOwned>(stored: ValueRef<'_>) -> Result<T> {
-    match stored {
-        ValueRef::Blob(record) => serde_json::from_slice(&zstd::stream::decode_all(record)?),
-        ValueRef::Text(record) => serde_json::from_slice(record),
-        _ => bail!("invalid stored monitoring event"),
-    }
-    .context("invalid stored monitoring event")
+    serde_json::from_slice(&expanded(stored)?).context("invalid stored monitoring record")
 }

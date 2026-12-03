@@ -95,9 +95,9 @@ pub fn page(
     connection: &Connection,
     filter: &EventFilter,
     limit: usize,
-) -> Result<Vec<JournalEvent>> {
+) -> Result<(Vec<JournalEvent>, bool)> {
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let mut query = String::from(
@@ -154,11 +154,19 @@ pub fn page(
     parameters.push(Value::Integer(i64::try_from(limit)?));
     let mut statement = connection.prepare(&query)?;
     let mut rows = statement.query(params_from_iter(parameters))?;
+    let mut bytes = 0_usize;
     let mut events = Vec::new();
 
     while let Some(row) = rows.next()? {
+        if bytes >= super::compression::PAGE_BYTES {
+            return Ok((events, true));
+        }
+
         let sequence: i64 = row.get(0)?;
-        let event: JournalEvent = super::compression::restored(row.get_ref(1)?)?;
+        let record = super::compression::expanded(row.get_ref(1)?)?;
+        bytes = bytes.saturating_add(record.len());
+        let event: JournalEvent =
+            serde_json::from_slice(&record).context("invalid stored monitoring event")?;
         event.validate()?;
         ensure!(
             sequence > 0 && sequence as u64 == event.sequence,
@@ -167,7 +175,7 @@ pub fn page(
         events.push(event);
     }
 
-    Ok(events)
+    Ok((events, false))
 }
 
 fn fold(value: &str) -> String {

@@ -4,6 +4,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::time::Duration;
 
 const BATCH: i64 = 500;
+const INACTIVE_ISSUES: &str = "SELECT identifier FROM native_monitoring_issues
+     WHERE NOT (is_current = 1 AND state = 'open')";
+const ISSUE_BATCH: i64 = 50;
 pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_SIZE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const START_ALLOWANCE: Duration = Duration::from_secs(120);
@@ -104,11 +107,47 @@ impl Retention {
                   WHERE observed_at < ?1 ORDER BY observed_at LIMIT ?2)",
                 params![oldest, BATCH],
             )?;
+            removed += connection.execute(
+                &format!(
+                    "DELETE FROM native_monitoring_issues WHERE identifier IN
+                     ({INACTIVE_ISSUES} AND last_seen < ?1 ORDER BY last_seen LIMIT ?2)"
+                ),
+                params![oldest, ISSUE_BATCH],
+            )?;
         }
 
         if let Some(bytes) = self.bytes
             && used_bytes(connection)? > bytes
         {
+            let event: Option<i64> = connection
+                .query_row(
+                    "SELECT observed_at FROM native_journal_event_index ORDER BY sequence LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let issue: Option<i64> = connection
+                .query_row(
+                    &format!(
+                        "SELECT last_seen FROM native_monitoring_issues WHERE identifier IN
+                         ({INACTIVE_ISSUES} ORDER BY last_seen LIMIT 1)"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if issue.is_some_and(|issue| event.is_none_or(|event| issue < event)) {
+                return Ok(removed
+                    + connection.execute(
+                        &format!(
+                            "DELETE FROM native_monitoring_issues WHERE identifier IN
+                             ({INACTIVE_ISSUES} ORDER BY last_seen LIMIT ?1)"
+                        ),
+                        [ISSUE_BATCH],
+                    )?);
+            }
+
             let through: Option<i64> = connection
                 .query_row(
                     "SELECT MAX(sequence) FROM

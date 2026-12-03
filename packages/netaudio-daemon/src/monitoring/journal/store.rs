@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod compaction;
-mod compression;
+pub mod compression;
 mod index;
 mod memory;
 pub mod retention;
@@ -244,7 +244,8 @@ impl JournalDatabase {
         issues::store::initialize(&transaction)?;
         transaction.commit()?;
         compaction::initialize(&mut connection)?;
-        let compressed = compression::initialize(&mut connection)?;
+        let compressed = compression::initialize(&mut connection, &compression::EVENTS)?
+            | compression::initialize(&mut connection, &compression::ISSUES)?;
         let trimmed = retention.trim_at_start(&connection)?;
         compaction::reclaim(&connection, compressed || trimmed != 0)?;
         Ok(Self {
@@ -393,8 +394,8 @@ impl JournalDatabase {
         } else {
             limit.saturating_add(1)
         };
-        let mut events = index::page(&self.connection, filter, requested)?;
-        let more = events.len() > limit;
+        let (mut events, bounded) = index::page(&self.connection, filter, requested)?;
+        let more = bounded || events.len() > limit;
         events.truncate(limit);
 
         let recorded_since = self
