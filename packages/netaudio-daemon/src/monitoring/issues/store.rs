@@ -1,6 +1,7 @@
 use super::model::{Issue, Kind, Lifecycle, ObservationState, SCHEMA_VERSION};
 use super::Change;
 use crate::monitoring::journal::model::{EventKind, JournalEvent, Severity};
+use crate::monitoring::journal::store::compression;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use caseless::Caseless;
@@ -128,8 +129,7 @@ pub fn initialize(transaction: &Transaction<'_>) -> Result<()> {
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let raw: String = row.get(0)?;
-        let event: JournalEvent = serde_json::from_str(&raw)?;
+        let event: JournalEvent = compression::restored(row.get_ref(0)?)?;
         let opened = event.kind == EventKind::IssueOpened;
         let issue: Issue = serde_json::from_value(event.current_value)
             .context("invalid saved issue transition")?;
@@ -151,11 +151,13 @@ pub fn restore(transaction: &Transaction<'_>) -> Result<Vec<Issue>> {
         "SELECT record FROM native_monitoring_issues WHERE is_current = 1 AND state = 'open'",
     )?;
     let records = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([], |row| {
+            Ok(compression::restored::<Issue>(row.get_ref(0)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut issues = Vec::new();
     for record in records {
-        let mut issue: Issue = serde_json::from_str(&record)?;
+        let mut issue = record?;
         issue.observation_state = ObservationState::Unobservable;
         save(transaction, &issue, false)?;
         issues.push(issue);
@@ -206,38 +208,69 @@ fn save(transaction: &Transaction<'_>, issue: &Issue, opened: bool) -> Result<()
     let state = serde_json::to_value(issue.state)?;
     let kind = serde_json::to_value(issue.kind)?;
     let severity = serde_json::to_value(issue.severity)?;
-    let record = serde_json::to_string(issue)?;
-    let identifier: Option<i64> = if opened {
+    let record = |unobservable: bool| -> Result<Vec<u8>> {
+        if unobservable {
+            let mut record = serde_json::to_value(issue)?;
+            record["observation_state"] = json!("unobservable");
+            compression::compressed(&record)
+        } else {
+            compression::compressed(issue)
+        }
+    };
+    let identifier: Option<(i64, bool)> = if opened {
         None
     } else {
         transaction
             .query_row(
-                "SELECT identifier FROM native_monitoring_issues
+                "SELECT identifier, is_current FROM native_monitoring_issues
          WHERE issue_identity = ?1 AND first_seen = ?2
          ORDER BY identifier DESC LIMIT 1",
                 params![issue.issue_id, issue.first_seen],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
     };
-    let identifier = if let Some(identifier) = identifier {
+    let identifier = if let Some((identifier, current)) = identifier {
         transaction.execute(
             "UPDATE native_monitoring_issues SET last_seen = ?1, state = ?2, kind = ?3, severity = ?4,
-             record = CASE WHEN is_current = 0 AND ?2 = 'open' THEN json_set(?5, '$.observation_state', 'unobservable') ELSE ?5 END,
-             resolved_at = ?6 WHERE identifier = ?7",
-            params![observed, state.as_str(), kind.as_str(), severity.as_str(), record, resolved, identifier],
+             record = ?5, resolved_at = ?6 WHERE identifier = ?7",
+            params![observed, state.as_str(), kind.as_str(), severity.as_str(), record(!current && state.as_str() == Some("open"))?, resolved, identifier],
         )?;
         identifier
     } else {
-        transaction.execute(
-            "UPDATE native_monitoring_issues SET is_current = 0,
-             record = CASE WHEN state = 'open' THEN json_set(record, '$.observation_state', 'unobservable') ELSE record END
-             WHERE issue_identity = ?1 AND is_current = 1",
-            [&issue.issue_id],
-        )?;
+        let superseded = transaction
+            .query_row(
+                "SELECT identifier, state, record FROM native_monitoring_issues
+                 WHERE issue_identity = ?1 AND is_current = 1",
+                [&issue.issue_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        compression::restored::<Value>(row.get_ref(2)?),
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((superseded, state, previous)) = superseded {
+            if state == "open" {
+                let mut previous = previous?;
+                previous["observation_state"] = json!("unobservable");
+                transaction.execute(
+                    "UPDATE native_monitoring_issues SET is_current = 0, record = ?1 WHERE identifier = ?2",
+                    params![compression::compressed(&previous)?, superseded],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE native_monitoring_issues SET is_current = 0 WHERE identifier = ?1",
+                    [superseded],
+                )?;
+            }
+        }
         transaction.execute(
             "INSERT INTO native_monitoring_issues (issue_identity, first_seen, last_seen, state, kind, severity, record, resolved_at, is_current) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-            params![issue.issue_id, issue.first_seen, observed, state.as_str(), kind.as_str(), severity.as_str(), record, resolved],
+            params![issue.issue_id, issue.first_seen, observed, state.as_str(), kind.as_str(), severity.as_str(), record(false)?, resolved],
         )?;
         transaction.last_insert_rowid()
     };
@@ -263,7 +296,7 @@ pub fn page(connection: &Connection, filter: &Filter, view_limit: usize) -> Resu
         Some(filter.limit.unwrap_or(view_limit))
     };
     let mut query =
-        "SELECT identifier, last_seen, record, is_current FROM native_monitoring_issues WHERE 1"
+        "SELECT identifier, last_seen, record, is_current, state FROM native_monitoring_issues WHERE 1"
             .to_owned();
     let mut parameters = Vec::new();
     if limit.is_none() {
@@ -309,6 +342,7 @@ pub fn page(connection: &Connection, filter: &Filter, view_limit: usize) -> Resu
     let mut rows = statement.query(params_from_iter(parameters))?;
     let mut issues = Vec::new();
     let mut active_count = 0;
+    let mut bytes = 0_usize;
     let mut last = None;
     let mut more = false;
     while let Some(row) = rows.next()? {
@@ -316,12 +350,16 @@ pub fn page(connection: &Connection, filter: &Filter, view_limit: usize) -> Resu
             more = true;
             break;
         }
-        let record: String = row.get(2)?;
-        let issue = serde_json::from_str::<Issue>(&record)?;
-        if row.get::<_, bool>(3)? && issue.state == Lifecycle::Open {
+        if row.get::<_, bool>(3)? && row.get_ref(4)?.as_str()? == "open" {
             active_count += 1;
         }
-        issues.push(issue);
+        if bytes >= compression::PAGE_BYTES {
+            more = true;
+            continue;
+        }
+        let record = compression::expanded(row.get_ref(2)?)?;
+        bytes = bytes.saturating_add(record.len());
+        issues.push(serde_json::from_slice::<Issue>(&record)?);
         last = Some((row.get::<_, i64>(1)?, row.get::<_, i64>(0)?));
     }
     Ok(Page {
