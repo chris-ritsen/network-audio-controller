@@ -242,7 +242,7 @@ impl JournalDatabase {
             issues: serde_json::to_value(self.issues(&Default::default())?)?,
             events: self.overview_page(&Default::default())?,
             disappeared: self.overview_page(&EventFilter {
-                kind: Some(super::model::EventKind::DeviceDisappeared),
+                kinds: vec![super::model::EventKind::DeviceDisappeared],
                 ..Default::default()
             })?,
         });

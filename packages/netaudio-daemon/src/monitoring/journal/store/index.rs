@@ -114,19 +114,29 @@ pub fn page(
             .unwrap_or(i64::MAX),
     )];
 
-    for (column, value) in [
-        ("kind", filter.kind.map(serde_json::to_value).transpose()?),
-        (
-            "severity",
-            filter.severity.map(serde_json::to_value).transpose()?,
-        ),
-    ] {
-        if let Some(value) = value {
-            query.push_str(&format!(" AND entry.{column} = ?"));
+    if !filter.kinds.is_empty() {
+        query.push_str(&format!(
+            " AND entry.kind IN ({})",
+            vec!["?"; filter.kinds.len()].join(", ")
+        ));
+        for kind in &filter.kinds {
             parameters.push(Value::Text(
-                value.as_str().context("invalid event filter")?.to_owned(),
+                serde_json::to_value(kind)?
+                    .as_str()
+                    .context("invalid event filter")?
+                    .to_owned(),
             ));
         }
+    }
+
+    if let Some(severity) = filter.severity {
+        query.push_str(" AND entry.severity = ?");
+        parameters.push(Value::Text(
+            serde_json::to_value(severity)?
+                .as_str()
+                .context("invalid event filter")?
+                .to_owned(),
+        ));
     }
 
     if let Some(device) = &filter.device {

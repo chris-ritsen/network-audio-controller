@@ -2,9 +2,17 @@ import { Notice, Panel } from "../components.js";
 import { api } from "../api.js";
 import * as format from "../format.js";
 import { t } from "../i18n.js";
-import { html, useEffect, useState } from "../lib/preact.js";
+import { html, useEffect, useRef, useState } from "../lib/preact.js";
 import { setQueryParameters } from "../router.js";
-import { events } from "../store.js";
+import { connectionState, events } from "../store.js";
+
+const JOURNAL_KINDS = [
+  "clock_role_changed",
+  "clock_status_changed",
+  "setting_changed",
+];
+
+const JOURNAL_PAGE_SIZE = 200;
 
 const SEVERITY_LABELS = {
   error: t("Error"),
@@ -164,8 +172,36 @@ function EventDetails({ event }) {
   `;
 }
 
+function journalPage(beforeSequence) {
+  const filter = { kind: JOURNAL_KINDS.join(","), limit: JOURNAL_PAGE_SIZE };
+  if (beforeSequence) filter.before_sequence = beforeSequence;
+  return api.getEventJournal(filter);
+}
+
+function latestStreamedSequence() {
+  return (
+    events.value.find((entry) => entry.payload?.event === "monitoring_event")
+      ?.payload?.journal_event?.sequence || 0
+  );
+}
+
+function streamedSince(sequence) {
+  const found = [];
+  for (const entry of events.value) {
+    if (entry.payload?.event !== "monitoring_event") continue;
+    const journalEvent = entry.payload.journal_event;
+    if (!journalEvent || journalEvent.sequence <= sequence) break;
+    if (JOURNAL_KINDS.includes(journalEvent.kind)) found.push(journalEvent);
+  }
+  return found;
+}
+
 function EventLog({ query }) {
-  const [payload, setPayload] = useState(null);
+  const [journal, setJournal] = useState({
+    events: [],
+    olderBefore: null,
+    recorded: false,
+  });
   const [error, setError] = useState(null);
   const minimumSeverity =
     SEVERITY_RANK[query.severity] === undefined ? "info" : query.severity;
@@ -173,21 +209,28 @@ function EventLog({ query }) {
   const selectedKey = query.event || null;
   const setSelectedKey = (key) => setQueryParameters({ event: key });
   const [clearing, setClearing] = useState(false);
-  const latestJournalSequence = events.value.find(
-    (entry) => entry.payload?.event === "monitoring_event",
-  )?.payload?.journal_event?.sequence;
+  const end = useRef(null);
+  const loaded = useRef(false);
+  const streamFloor = useRef(0);
+  const streamOpen = connectionState.value === "open";
+  const latestJournalSequence = latestStreamedSequence();
 
   useEffect(() => {
+    if (!streamOpen && loaded.current) return undefined;
     let disposed = false;
-    api.getEventJournal().then(
-      (value) => {
-        if (!disposed) {
-          setPayload({
-            ...value,
-            events: Array.isArray(value?.events) ? value.events : [],
-          });
-          setError(null);
-        }
+    streamFloor.current = latestStreamedSequence();
+    journalPage().then(
+      (page) => {
+        if (disposed) return;
+        const stored = Array.isArray(page?.events) ? page.events : [];
+        const newest = Math.max(stored[0]?.sequence || 0, streamFloor.current);
+        loaded.current = true;
+        setJournal({
+          events: [...streamedSince(newest), ...stored],
+          olderBefore: page?.next_before_sequence || null,
+          recorded: Boolean(page?.recorded_since),
+        });
+        setError(null);
       },
       (failure) => {
         if (!disposed) setError(failure.message);
@@ -196,9 +239,58 @@ function EventLog({ query }) {
     return () => {
       disposed = true;
     };
+  }, [streamOpen]);
+
+  useEffect(() => {
+    setJournal((held) => {
+      const arrived = streamedSince(
+        Math.max(held.events[0]?.sequence || 0, streamFloor.current),
+      );
+      const recorded =
+        held.recorded || latestJournalSequence > streamFloor.current;
+      if (!arrived.length && recorded === held.recorded) return held;
+      return { ...held, events: [...arrived, ...held.events], recorded };
+    });
   }, [latestJournalSequence]);
 
-  const entries = (payload?.events || []).flatMap(danteEvents);
+  useEffect(() => {
+    const target = end.current;
+    const olderBefore = journal.olderBefore;
+    if (!target || !olderBefore) return undefined;
+    let disposed = false;
+    const observer = new IntersectionObserver((records) => {
+      if (!records.some((record) => record.isIntersecting)) return;
+      observer.disconnect();
+      journalPage(olderBefore).then(
+        (page) => {
+          if (disposed) return;
+          setJournal((held) =>
+            held.olderBefore === olderBefore
+              ? {
+                  ...held,
+                  events: [
+                    ...held.events,
+                    ...(Array.isArray(page?.events) ? page.events : []),
+                  ],
+                  olderBefore: page?.next_before_sequence || null,
+                }
+              : held,
+          );
+          setError(null);
+        },
+        (failure) => {
+          if (!disposed) setError(failure.message);
+        },
+      );
+    });
+    observer.observe(target);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+    };
+  }, [journal.olderBefore]);
+
+  const entries = journal.events.flatMap(danteEvents);
   const minimumRank = SEVERITY_RANK[minimumSeverity];
   const needle = filter.trim().toLowerCase();
   const visible = entries.filter((event) => {
@@ -219,7 +311,8 @@ function EventLog({ query }) {
     setClearing(true);
     try {
       await api.clearEventJournal();
-      setPayload({ ...payload, count: 0, events: [] });
+      streamFloor.current = latestStreamedSequence();
+      setJournal({ events: [], olderBefore: null, recorded: false });
       setSelectedKey(null);
       setError(null);
     } catch (failure) {
@@ -268,6 +361,11 @@ function EventLog({ query }) {
             })}
           </tbody>
         </table>
+        ${
+          journal.olderBefore
+            ? html`<div class="event-log-end" ref=${end}></div>`
+            : null
+        }
       </div>
       <div class="event-log-controls">
         <label class="event-severity-filter">
@@ -302,7 +400,7 @@ function EventLog({ query }) {
           <button
             type="button"
             class="btn btn-sm"
-            disabled=${!payload?.events?.length || clearing}
+            disabled=${!(journal.recorded || journal.events.length) || clearing}
             aria-busy=${clearing ? "true" : null}
             onClick=${clear}
           >

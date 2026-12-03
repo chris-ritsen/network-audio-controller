@@ -155,7 +155,8 @@ export const api = {
   getMeteringCache: () => get("/metering/cache"),
   getMeteringSnapshot: (name) =>
     get(`/metering/snapshot/${encodeURIComponent(name)}`),
-  getEventJournal: () => get("/event-journal"),
+  getEventJournal: (filter) =>
+    get(`/event-journal?${new URLSearchParams(filter)}`),
   clearEventJournal: () => destroy("/event-journal"),
   getTransmitFlows: (device) =>
     get(`/transmit-flows/${encodeURIComponent(device)}`),
