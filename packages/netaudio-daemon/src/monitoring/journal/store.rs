@@ -413,6 +413,14 @@ impl JournalDatabase {
         transaction.execute("UPDATE layout SET saved_at = ?1", [wall_time()])?;
         transaction.commit()?;
         self.overview = None;
+
+        if let Err(error) = self
+            .connection
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        {
+            tracing::warn!(%error, "event journal space was not returned to the filesystem");
+        }
+
         Ok(json!({
             "cleared": cleared,
             "scope": "local_event_journal",

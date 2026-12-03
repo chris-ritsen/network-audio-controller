@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::time::Duration;
 
 const BATCH: i64 = 500;
-pub const DEFAULT_SIZE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_SIZE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const START_ALLOWANCE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
