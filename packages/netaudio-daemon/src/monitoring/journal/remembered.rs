@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SAVE_COALESCING: Duration = Duration::from_secs(60);
+const SAVE_COALESCING: Duration = Duration::from_secs(3_600);
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Device {
