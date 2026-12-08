@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import local_rules
 
 WIDTH = 72
 SCISSORS = "# ------------------------ >8 ------------------------"
 LIST_MARKER = re.compile(r"^(\s*)((?:[-*+]|\d+[.)])\s+)?")
+CLOSING_KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w./-]+)?#\d+", re.IGNORECASE)
+TRAILER = re.compile(r"^(?:Claude-Session|Co-Authored-By|Generated-By|Generated with)\b", re.IGNORECASE)
 
 
-def body_lines(message):
-    lines = message.split("\n")
-    for number, line in enumerate(lines[1:], start=2):
+def message_lines(message):
+    for number, line in enumerate(message.split("\n"), start=1):
         if line == SCISSORS:
             return
         if line.startswith("#"):
@@ -27,13 +33,22 @@ def could_wrap(line):
 def main():
     with open(sys.argv[1], encoding="utf-8") as message_file:
         message = message_file.read()
-    unwrapped = [(number, line) for number, line in body_lines(message) if could_wrap(line)]
-    if not unwrapped:
+    content_rules = local_rules.load()["content"]
+    problems = []
+    for number, line in message_lines(message):
+        if number > 1 and could_wrap(line):
+            problems.append(f"  line {number}: longer than {WIDTH} columns ({len(line)}): {line}")
+        if CLOSING_KEYWORD.search(line):
+            problems.append(f"  line {number}: closes an issue; write 'Addresses #N': {line}")
+        if TRAILER.search(line):
+            problems.append(f"  line {number}: attribution trailer: {line}")
+        for pattern in local_rules.matches(content_rules, line):
+            problems.append(f"  line {number}: matches {pattern}: {line}")
+    if not problems:
         return 0
-    print(f"Commit message body lines must wrap at {WIDTH} columns.", file=sys.stderr)
-    print("A longer line may hold only one unbreakable word, such as a URL.", file=sys.stderr)
-    for number, line in unwrapped:
-        print(f"  line {number} ({len(line)} columns): {line}", file=sys.stderr)
+    print("Commit message rejected.", file=sys.stderr)
+    for problem in problems:
+        print(problem, file=sys.stderr)
     return 1
 
 

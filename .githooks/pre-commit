@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import local_rules
+
+
+def staged_paths():
+    output = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8", errors="replace")
+    return [path for path in output.split("\0") if path]
+
+
+def added_lines():
+    output = subprocess.run(
+        ["git", "diff", "--cached", "--unified=0", "--no-color", "--diff-filter=ACMR"],
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8", errors="replace")
+    path = None
+    number = 0
+    for line in output.split("\n"):
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+        elif line.startswith("@@"):
+            number = int(line.split("+")[1].split(",")[0].split(" ")[0])
+        elif line.startswith("+") and path is not None:
+            yield path, number, line[1:]
+            number += 1
+
+
+def main():
+    rules = local_rules.load()
+    problems = []
+    for path in staged_paths():
+        for pattern in local_rules.matches(rules["path"], path):
+            problems.append(f"  {path}: path matches {pattern}")
+    for path, number, line in added_lines():
+        for pattern in local_rules.matches(rules["content"], line):
+            problems.append(f"  {path}:{number}: matches {pattern}: {line.strip()}")
+    if not problems:
+        return 0
+    print("Staged changes break a local commit rule.", file=sys.stderr)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
