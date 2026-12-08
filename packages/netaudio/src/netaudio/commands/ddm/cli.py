@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
+import click
 import typer
 
 from netaudio.cli_support.context import _get_state
@@ -51,7 +52,7 @@ def _choose(description: str, labels: list[str]) -> int:
     typer.echo(f"Available {description}:")
     for number, label in enumerate(labels, 1):
         typer.echo(f"  {number}. {label}")
-    return typer.prompt(f"Select {description}", type=typer.IntRange(1, len(labels))) - 1
+    return typer.prompt(f"Select {description}", type=click.IntRange(1, len(labels))) - 1
 
 
 def _select_domain(domains: list[dict], requested: str | None) -> dict:
