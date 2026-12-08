@@ -11670,7 +11670,11 @@
           }
         },
         "additionalProperties": true,
-        "description": "Complete SAP/SDP observation. Identity is source IPv4 plus session ID. Includes source, interface, expiry and routability evidence."
+        "description": "Complete SAP/SDP observation. Identity is source IPv4 plus session ID. Includes source, interface, expiry and routability evidence.",
+        "required": [
+          "session_id",
+          "source_ipv4"
+        ]
       },
       "ExternalFlowChanged": {
         "type": "object",
