@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -216,6 +217,7 @@ def project_checks(library, *, offline=False):
         ),
         Check("rust-format", "native", ["cargo", "fmt", "--all", "--", "--check"]),
         Check("source-rules", "native", [*python, "scripts/lint_rules.py"]),
+        *([Check("unused-dependencies", "native", ["cargo", "machete"])] if shutil.which("cargo-machete") else []),
         Check(
             "endpoint-clippy",
             "native",

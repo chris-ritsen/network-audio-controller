@@ -82,3 +82,6 @@ zbus = { version = "6.3.0", default-features = false, features = ["object-manage
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_IO"] }
+
+[package.metadata.cargo-machete]
+ignored = ["rustls-webpki"]
