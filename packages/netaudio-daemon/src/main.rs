@@ -27,6 +27,8 @@ struct Arguments {
     dissect: bool,
     #[arg(long)]
     private: bool,
+    #[arg(long, help = "Print the HTTP API description as JSON, then exit")]
+    describe_api: bool,
     #[arg(
         long,
         help = "Print the web addresses and TLS identity as JSON, then exit"
@@ -36,6 +38,11 @@ struct Arguments {
 
 fn main() -> Result<()> {
     let arguments = Arguments::parse();
+
+    if arguments.describe_api {
+        println!("{}", netaudio_daemon::http::documentation::description()?);
+        return Ok(());
+    }
 
     if arguments.describe_transport {
         let configuration =

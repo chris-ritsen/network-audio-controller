@@ -110,6 +110,11 @@ impl Document {
 
 type Documents = BTreeMap<String, Document>;
 
+pub fn description() -> Result<String> {
+    let contract = contract::generate().context("generate HTTP API contract")?;
+    Ok(serde_json::to_string_pretty(&contract)?)
+}
+
 pub fn router() -> Result<Router> {
     let contract = contract::generate().context("generate HTTP API contract")?;
     let mut documents = Documents::new();
