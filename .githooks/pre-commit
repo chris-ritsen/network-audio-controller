@@ -35,6 +35,13 @@ def added_lines():
             number += 1
 
 
+def lint():
+    script = os.path.join("scripts", "lint_rules.py")
+    if not os.path.exists(script):
+        return 0
+    return subprocess.run([sys.executable, script]).returncode
+
+
 def main():
     rules = local_rules.load()
     problems = []
@@ -44,12 +51,12 @@ def main():
     for path, number, line in added_lines():
         for pattern in local_rules.matches(rules["content"], line):
             problems.append(f"  {path}:{number}: matches {pattern}: {line.strip()}")
-    if not problems:
-        return 0
-    print("Staged changes break a local commit rule.", file=sys.stderr)
-    for problem in problems:
-        print(problem, file=sys.stderr)
-    return 1
+    if problems:
+        print("Staged changes break a local commit rule.", file=sys.stderr)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return 1
+    return lint()
 
 
 if __name__ == "__main__":
