@@ -215,6 +215,7 @@ def project_checks(library, *, offline=False):
             ],
         ),
         Check("rust-format", "native", ["cargo", "fmt", "--all", "--", "--check"]),
+        Check("source-rules", "native", [*python, "scripts/lint_rules.py"]),
         Check(
             "endpoint-clippy",
             "native",
@@ -239,6 +240,11 @@ def project_checks(library, *, offline=False):
                 "-D",
                 "warnings",
             ],
+        ),
+        *(
+            [Check("panic-sites", "native", [*python, "scripts/check_panics.py", *(["--offline"] if offline else [])])]
+            if sys.platform == "darwin"
+            else []
         ),
         Check(
             "web-format",
