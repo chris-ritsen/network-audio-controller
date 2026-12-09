@@ -125,6 +125,11 @@ struct Browser {
 impl Browser {
     fn start(network: &NetworkSnapshot, peers: bool) -> Result<Self> {
         let (shared, alone) = network.ipv4_query_addresses();
+
+        if shared.is_empty() && alone.is_empty() {
+            tracing::warn!("no running IPv4 network interface; device discovery is not listening");
+        }
+
         let mut browser = Self {
             daemons: Vec::new(),
             monitors: SelectAll::new(),
