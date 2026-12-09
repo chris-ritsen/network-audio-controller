@@ -7507,25 +7507,70 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Operation result; consult documented observation and confirmation fields.",
+            "description": "Transmit flow inventory read back from the device.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "device": {
+                      "type": "string"
+                    },
+                    "flow_protocol_id": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 65535
+                    },
                     "flows": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": true
+                        "$ref": "#/components/schemas/TransmitFlowSpecification"
                       }
                     },
-                    "complete": {
-                      "type": "boolean"
+                    "maximum_flow_slots": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "reported_flow_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "schema_version": {
+                      "type": "integer",
+                      "const": 1
+                    },
+                    "unparsed_records": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "error": {
+                            "type": "string"
+                          },
+                          "raw_record": {},
+                          "record_index": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "error",
+                          "raw_record"
+                        ]
+                      }
                     }
                   },
-                  "additionalProperties": true
+                  "required": [
+                    "device",
+                    "flow_protocol_id",
+                    "flows",
+                    "reported_flow_count",
+                    "schema_version",
+                    "unparsed_records"
+                  ]
                 }
               }
             }
