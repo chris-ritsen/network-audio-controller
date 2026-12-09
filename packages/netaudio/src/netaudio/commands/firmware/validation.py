@@ -177,7 +177,7 @@ def _scan_spartan6_type_one_packet(payload, header, packet_offset, scan):
     data_end = scan.word_offset + word_count * 2
     if data_end > len(payload):
         raise ValueError(f"Truncated Spartan-6 type-1 packet at 0x{packet_offset:x}")
-    data_words = struct.unpack_from(f">{word_count}H", payload, scan.word_offset) if word_count else ()
+    data_words = struct.unpack_from(f">{word_count}H", payload, scan.word_offset)
     scan.word_offset = data_end
     if operation != 2:
         return

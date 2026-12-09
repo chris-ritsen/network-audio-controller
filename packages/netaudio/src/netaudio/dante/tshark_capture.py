@@ -357,9 +357,14 @@ class TsharkCapture:
             logger.error("tshark binary not found")
             return
 
+        output = self._process.stdout
+        if output is None:
+            logger.error("tshark started without an output pipe")
+            return
+
         was_cancelled = False
         try:
-            async for raw_line in self._process.stdout:
+            async for raw_line in output:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue

@@ -329,7 +329,9 @@ class Schema:
 
 @lru_cache(maxsize=1)
 def _load_bundled_schema() -> Schema:
-    document = json.loads(resources.files(__package__).joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8"))
+    document = json.loads(
+        resources.files("netaudio.commands.ddm").joinpath(SCHEMA_RESOURCE).read_text(encoding="utf-8")
+    )
     return Schema(document)
 
 

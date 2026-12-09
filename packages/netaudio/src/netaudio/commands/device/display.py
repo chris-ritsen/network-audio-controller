@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 
@@ -185,7 +186,8 @@ def _format_bluetooth(device) -> str:
 
 def clock_port_name(record: dict, records: list[dict]) -> str:
     index = record.get("network_interface_index")
-    interface = {0: "Primary", 1: "Secondary"}.get(
+    labels: dict[Any, str] = {0: "Primary", 1: "Secondary"}
+    interface = labels.get(
         index,
         (
             f"Interface {index}"

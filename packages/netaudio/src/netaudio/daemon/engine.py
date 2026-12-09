@@ -64,6 +64,8 @@ def start() -> int:
     environment.setdefault("RUST_LOG", log_level())
 
     process = subprocess.Popen(arguments, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    if process.stdin is None or process.stdout is None:
+        raise EngineFailure("the native engine started without its pipes")
     address = process.stdout.readline().decode().strip()
     if not address:
         process.stdin.close()
@@ -82,7 +84,8 @@ def stop() -> None:
     if process is None:
         return
 
-    process.stdin.close()
+    if process.stdin is not None:
+        process.stdin.close()
     try:
         process.wait(timeout=STOP_TIMEOUT)
     except subprocess.TimeoutExpired:

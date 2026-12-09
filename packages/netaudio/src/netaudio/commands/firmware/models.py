@@ -353,7 +353,7 @@ def _load_brooklyn2_hardware_profile(path: Path) -> Brooklyn2HardwareProfileInpu
     )
 
 
-def _parse_board_identity(data: dict) -> tuple[str, str | None]:
+def _parse_board_identity(data: dict) -> tuple[Literal["synthetic", "physical"], str | None]:
     identity_kind = data["identity_kind"]
     if identity_kind not in ("synthetic", "physical"):
         raise ValueError("Board-information field identity_kind must be synthetic or physical")

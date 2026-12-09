@@ -13,7 +13,7 @@ def _default_interface() -> tuple[str, str]:
     if sys.platform == "darwin":
         interface, service_name = _default_interface_macos()
         if interface:
-            return interface, service_name
+            return interface, service_name or "default route"
 
     interfaces = get_available_interfaces()
     for name, ip, _ in interfaces:

@@ -7,7 +7,7 @@ import socket
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 
@@ -172,7 +172,7 @@ class PacketDeduplicator:
 
 @dataclass
 class CollectContext:
-    client: object
+    client: Any
     collector_host: str
     deduplicator: PacketDeduplicator
     plan: CollectPlan
@@ -181,7 +181,7 @@ class CollectContext:
     totals: CollectTotals = field(default_factory=CollectTotals)
 
 
-def _parse_stream_integer(value: object) -> int | None:
+def _parse_stream_integer(value: Any) -> int | None:
     if value in (None, ""):
         return None
     try:
@@ -242,12 +242,12 @@ def _plan_collect(
 ) -> CollectPlan:
     _require_positive_session_id(session_id, "--session-id")
     if session_id is not None and session is not None:
-        raise typer.Exit("Use either --session-id or --session, not both.")
+        raise SystemExit("Use either --session-id or --session, not both.")
     profile_cfg, _ = _load_capture_profile(config, profile)
     capture_cfg = _as_dict(profile_cfg.get("capture"))
     resolved_stream = _coalesce(stream, capture_cfg.get("ingress_stream"))
     if not resolved_stream:
-        raise typer.Exit("--stream is required (or set capture.ingress_stream in config).")
+        raise SystemExit("--stream is required (or set capture.ingress_stream in config).")
     resolved_publish_stream = _coalesce(publish_stream, capture_cfg.get("unified_stream"))
     resolved_db = _resolve_db_from_config(db, profile_cfg)
     resolved_redis = _resolve_redis_from_config(
@@ -260,7 +260,7 @@ def _plan_collect(
     )
     resolved_dedupe, resolved_dedupe_window = _resolve_dedupe_settings(dedupe, dedupe_window_ms, capture_cfg)
     if resolved_publish_stream and resolved_publish_stream == resolved_stream:
-        raise typer.Exit("--publish-stream must be different from --stream to avoid event loops.")
+        raise SystemExit("--publish-stream must be different from --stream to avoid event loops.")
     session_selector = str(_coalesce(session, capture_cfg.get("session"), "active")).strip() or "active"
     return CollectPlan(
         block_milliseconds=block_ms,
@@ -607,7 +607,7 @@ def follow(
     capture_cfg = _as_dict(profile_cfg.get("capture"))
     resolved_stream = _coalesce(stream, capture_cfg.get("unified_stream"), capture_cfg.get("ingress_stream"))
     if not resolved_stream:
-        raise typer.Exit("--stream is required (or set capture.unified_stream in config).")
+        raise SystemExit("--stream is required (or set capture.unified_stream in config).")
     (
         resolved_redis_host,
         resolved_redis_port,
@@ -636,7 +636,7 @@ def follow(
     _print_packet_table_header()
 
     while True:
-        response = client.xread({str(resolved_stream): cursor}, count=count, block=block_ms)
+        response: Any = client.xread({str(resolved_stream): cursor}, count=count, block=block_ms)
         if not response:
             if once:
                 break

@@ -301,6 +301,8 @@ class ProtocolVerifier:
         return self.marker(label, marker_type="observation", note=note, data=data)
 
     def _observe_wire(self, payload: bytes, device_ip: str, port: int, direction: str) -> None:
+        if self._packet_store is None:
+            return
         if direction == "request":
             self._packet_store.store_packet(
                 PacketRecord(
@@ -339,6 +341,9 @@ class ProtocolVerifier:
 
         if label:
             self.marker(f"send_{label}", marker_type="step", note=f"Sending packet: {label}")
+
+        if self._transport is None:
+            raise RuntimeError("the verifier is not open")
 
         try:
             response = await self._transport.call(

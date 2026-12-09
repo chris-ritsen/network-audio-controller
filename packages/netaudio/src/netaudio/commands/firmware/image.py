@@ -76,6 +76,11 @@ class Brooklyn2PlacedFlash:
     partition_records: list[dict[str, Any]] = field(default_factory=list)
     physical_partition_records: list[dict[str, Any]] = field(default_factory=list)
 
+    def bootloader(self) -> tuple[bytes, dict[str, Any]]:
+        if self.bootloader_payload is None or self.bootloader_metadata is None:
+            raise RuntimeError("Bootloader payload was not produced")
+        return self.bootloader_payload, self.bootloader_metadata
+
 
 def _load_board_information(
     board_information_path: Path, hardware_profile: Brooklyn2HardwareProfile
@@ -284,8 +289,7 @@ def _place_brooklyn2_partitions(inputs: Brooklyn2BuildInputs) -> Brooklyn2Placed
         if _place_generated_partition(placed, physical_partition_name, flash_offset, partition_capacity, inputs):
             continue
         _place_payload_partition(placed, physical_partition_name, flash_offset, partition_capacity, inputs)
-    if placed.bootloader_payload is None or placed.bootloader_metadata is None:
-        raise RuntimeError("Bootloader payload was not produced")
+    placed.bootloader()
     return placed
 
 
@@ -317,9 +321,9 @@ def _brooklyn2_image_manifest(
         },
         "bootloader": {
             "filename": "bootloader.bin",
-            "size": len(placed.bootloader_payload),
-            "sha256": hashlib.sha256(placed.bootloader_payload).hexdigest(),
-            **placed.bootloader_metadata,
+            "size": len(placed.bootloader()[0]),
+            "sha256": hashlib.sha256(placed.bootloader()[0]).hexdigest(),
+            **placed.bootloader()[1],
         },
         "payloads": placed.partition_records,
         "unused_dnt_sections": unused_sections,
@@ -341,7 +345,7 @@ def _publish_brooklyn2_image(
     temporary_directory = Path(tempfile.mkdtemp(prefix=f".{output_directory.name}.", dir=output_parent))
     try:
         _write_synchronized_file(temporary_directory / "flash.bin", flash_bytes)
-        _write_synchronized_file(temporary_directory / "bootloader.bin", placed.bootloader_payload)
+        _write_synchronized_file(temporary_directory / "bootloader.bin", placed.bootloader()[0])
         _write_synchronized_file(temporary_directory / "brdinfo.bin", inputs.board_information_payload)
         if inputs.protected_capability_partition_payload is not None:
             _write_synchronized_file(temporary_directory / "cap.bin", inputs.protected_capability_partition_payload)

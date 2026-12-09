@@ -88,7 +88,8 @@ def operation_command_path(operation: str, graphql_name: str) -> tuple[str, ...]
 
 def _enum_type(schema: Schema, name: str) -> type[enum.Enum]:
     values = schema.type(name).enum_values
-    return enum.Enum(name, {value: value for value in values}, type=str)
+    created: Any = enum.Enum(name, {value: value for value in values}, type=str)
+    return created
 
 
 def _leaf_python_type(schema: Schema, reference: TypeReference) -> type | None:
@@ -285,7 +286,7 @@ def register_operation(
         response = execute(document, variables, field.name[:1].upper() + field.name[1:])
         render_result(response, field.name, result_type, require_ok=operation == "mutation")
 
-    callback.__signature__ = inspect.Signature(parameters)
+    setattr(callback, "__signature__", inspect.Signature(parameters))
     callback.__annotations__ = annotations
     callback.__name__ = _identifier(field.name)
     callback.__doc__ = _help_text(schema, operation, field)

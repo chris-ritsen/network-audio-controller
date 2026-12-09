@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import socket
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 
@@ -655,7 +655,7 @@ def marker(
             redis_password=resolved_redis_password,
             redis_socket=resolved_redis_socket,
         )
-        event = {
+        event: dict[Any, Any] = {
             "event": "marker",
             "source_host": resolved_host,
             "timestamp_ns": str(marker_ts),

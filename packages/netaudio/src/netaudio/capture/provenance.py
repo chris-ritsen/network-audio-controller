@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from netaudio.common.manifest import write_manifest
 from netaudio.dante.const import (
@@ -173,7 +174,7 @@ def _extract_seed_samples(
     start_ns: int | None = None,
     end_ns: int | None = None,
     device_ip: str | None = None,
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     protocol_csv = ",".join(str(protocol_id) for protocol_id in CAPTURE_PROTOCOL_IDS)
     scope_sql, scope_params = _build_packet_scope(
         session_id=session_id,
@@ -195,7 +196,7 @@ def _extract_seed_samples(
         ORDER BY p.protocol_id, p.opcode
     """
     database_rows = conn.execute(query, scope_params).fetchall()
-    rows: list[dict[str, object]] = []
+    rows: list[dict[str, Any]] = []
     for database_row in database_rows:
         sample = dict(database_row)
         sample["payload"] = decompress_payload(sample["payload"])
@@ -215,7 +216,7 @@ def _extract_seed_samples(
         scope_params,
     ).fetchall()
 
-    status_samples_by_code: dict[int, dict[str, object]] = {}
+    status_samples_by_code: dict[int, dict[str, Any]] = {}
     for row in status_rows:
         packet_id = int(row["id"])
         payload = decompress_payload(row["payload"])
@@ -238,8 +239,8 @@ def _extract_seed_samples(
 
 
 def _write_seed_samples(
-    rows: list[dict[str, object]],
-    status_samples: list[dict[str, object]],
+    rows: list[dict[str, Any]],
+    status_samples: list[dict[str, Any]],
     output_dir: Path,
     *,
     db_path: Path,

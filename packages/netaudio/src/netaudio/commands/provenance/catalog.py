@@ -74,7 +74,7 @@ def provenance_seed(
     resolved_database = _resolve_db_from_config(db, profile_config)
     database_path = Path(resolved_database).expanduser().resolve()
     if not database_path.exists():
-        raise typer.Exit(f"capture database not found: {database_path}")
+        raise SystemExit(f"capture database not found: {database_path}")
 
     output_directory = Path(out).expanduser().resolve() if out else _default_provenance_output_dir().resolve()
     if clean and output_directory.exists():
@@ -109,7 +109,7 @@ def provenance_seed(
         connection.close()
 
     if not rows and not status_samples:
-        raise typer.Exit("no packets matched scope in capture database. capture traffic first, or loosen filters.")
+        raise SystemExit("no packets matched scope in capture database. capture traffic first, or loosen filters.")
 
     manifest_path = _write_seed_samples(
         rows,
@@ -153,7 +153,7 @@ def provenance_label(
     resolved_database = _resolve_db_from_config(db, profile_config)
     database_path = Path(resolved_database).expanduser().resolve()
     if not database_path.exists():
-        raise typer.Exit(f"capture database not found: {database_path}")
+        raise SystemExit(f"capture database not found: {database_path}")
 
     labels_path = resolve_clean_labels_path(labels)
     store = PacketStore(db_path=resolved_database)
@@ -195,7 +195,7 @@ def provenance_label(
         connection.close()
 
     if not opcode_rows and not message_rows and not status_rows:
-        raise typer.Exit("no observed opcodes/messages/status values matched scope")
+        raise SystemExit("no observed opcodes/messages/status values matched scope")
 
     opcode_labels, message_labels = load_clean_labels(labels_path)
     status_labels = load_clean_subscription_status_labels(labels_path)
@@ -205,7 +205,7 @@ def provenance_label(
         try:
             key, value = _parse_set_opcode(token)
         except ValueError as exception:
-            raise typer.Exit(f"invalid --set-opcode {token!r}: {exception}")
+            raise SystemExit(f"invalid --set-opcode {token!r}: {exception}")
         opcode_labels[key] = value
         changed = True
 
@@ -213,7 +213,7 @@ def provenance_label(
         try:
             key, value = _parse_set_message(token)
         except ValueError as exception:
-            raise typer.Exit(f"invalid --set-message {token!r}: {exception}")
+            raise SystemExit(f"invalid --set-message {token!r}: {exception}")
         message_labels[key] = value
         changed = True
 
@@ -221,7 +221,7 @@ def provenance_label(
         try:
             key, value = _parse_set_status(token)
         except ValueError as exception:
-            raise typer.Exit(f"invalid --set-status {token!r}: {exception}")
+            raise SystemExit(f"invalid --set-status {token!r}: {exception}")
         status_labels[key] = value
         changed = True
 
@@ -272,7 +272,7 @@ def provenance_check(
 ):
     fixture_root = Path(fixtures_root).expanduser().resolve() if fixtures_root else _default_fixture_root().resolve()
     if not fixture_root.exists():
-        raise typer.Exit(f"fixture root not found: {fixture_root}")
+        raise SystemExit(f"fixture root not found: {fixture_root}")
 
     labels_path = resolve_clean_labels_path(labels)
     overrides_path = Path(overrides).expanduser().resolve() if overrides else _default_label_overrides_path().resolve()
@@ -346,14 +346,14 @@ def _discover_bundle_paths(bundle: str | None, fixtures_root: str | None) -> lis
     root = Path(fixtures_root).expanduser().resolve() if fixtures_root else _default_fixture_root().resolve()
     provenance_directory = root / "provenance" if root.name != "provenance" else root
     if not provenance_directory.exists():
-        raise typer.Exit(f"Provenance directory not found: {provenance_directory}")
+        raise SystemExit(f"Provenance directory not found: {provenance_directory}")
     bundle_paths = sorted(
         [path for path in provenance_directory.iterdir() if path.is_dir() and (path / "manifest.json").exists()]
         + list(provenance_directory.glob("*.tar.gz"))
         + list(provenance_directory.glob("*.zip"))
     )
     if not bundle_paths:
-        raise typer.Exit(f"No session bundles found in {provenance_directory}")
+        raise SystemExit(f"No session bundles found in {provenance_directory}")
     return bundle_paths
 
 

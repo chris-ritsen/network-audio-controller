@@ -35,7 +35,7 @@ def _switch_modes(redundancy: dict | None) -> tuple[str, str]:
     if not redundancy or not redundancy.get("current_mode"):
         return "not reported", ""
     current = MODE_LABELS.get(redundancy["current_mode"], "Unknown")
-    configured = MODE_LABELS.get(redundancy.get("configured_mode"), "Unknown")
+    configured = MODE_LABELS.get(redundancy.get("configured_mode") or "", "Unknown")
     available = ", ".join(
         MODE_LABELS.get(choice.get("mode"), "Unknown") for choice in redundancy.get("available_modes") or []
     )

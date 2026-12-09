@@ -1,3 +1,4 @@
+from typing import Any
 import typer
 
 from netaudio.cli_support.execution import run_with_devices
@@ -22,7 +23,7 @@ def _matching_leader_name(entries, follower):
 
 
 async def run_clock(devices) -> None:
-    entries = [
+    entries: list[dict[str, Any]] = [
         dict(device.record, server_name=server_name) for server_name, device in sort_devices(filter_devices(devices))
     ]
     if not entries:

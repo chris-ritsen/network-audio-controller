@@ -38,7 +38,7 @@ class AppSettings:
     def __init__(self):
         self.debug: bool = False
         self.no_color: bool = False
-        self._interface: str = DEFAULT_INTERFACE
+        self._interface: str | None = DEFAULT_INTERFACE
         self.metering_port: int = int(os.environ.get("NETAUDIO_METERING_PORT", DEFAULT_MULTICAST_METERING_PORT))
         self._daemon_port: int | None = None
         self._device_lock_key: bytes | None = None
@@ -65,11 +65,11 @@ class AppSettings:
         self._device_lock_key = value
 
     @property
-    def interface(self) -> str:
+    def interface(self) -> str | None:
         return self._interface
 
     @interface.setter
-    def interface(self, value: str) -> None:
+    def interface(self, value: str | None) -> None:
         self._interface = value
 
     @property

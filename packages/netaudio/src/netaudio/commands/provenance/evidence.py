@@ -206,6 +206,8 @@ def provenance_artifact(
             )
         )
         artifact = store.get_artifact(artifact_id)
+        if artifact is None:
+            raise RuntimeError(f"evidence artifact #{artifact_id} was not stored")
         marker_id = store.add_marker(
             session_id=resolved_session_id,
             marker_type="evidence",
@@ -494,7 +496,7 @@ def _validated_source_payload(row: dict) -> bytes:
             raise typer.Exit(1)
     else:
         try:
-            payload = zlib.decompress(stored_payload)
+            payload = zlib.decompress(stored_payload or b"")
         except (TypeError, zlib.error):
             payload = bytes(stored_payload or b"")
     if len(payload) < 8 or int.from_bytes(payload[2:4], "big") != len(payload):

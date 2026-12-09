@@ -328,7 +328,7 @@ def _load_bundle(bundle_path: Path) -> tuple[dict, dict[str, bytes]]:
                 else:
                     files[name] = content
             if manifest is None:
-                raise typer.Exit(f"No manifest.json in {bundle_path}")
+                raise SystemExit(f"No manifest.json in {bundle_path}")
             return manifest, files
 
     if bundle_path.suffix == ".zip":
@@ -345,12 +345,12 @@ def _load_bundle(bundle_path: Path) -> tuple[dict, dict[str, bytes]]:
                 else:
                     files[name] = content
             if manifest is None:
-                raise typer.Exit(f"No manifest.json in {bundle_path}")
+                raise SystemExit(f"No manifest.json in {bundle_path}")
             return manifest, files
 
     manifest_path = bundle_path / "manifest.json"
     if not manifest_path.exists():
-        raise typer.Exit(f"No manifest.json in {bundle_path}")
+        raise SystemExit(f"No manifest.json in {bundle_path}")
 
     with open(manifest_path) as manifest_file:
         manifest = json.load(manifest_file)
@@ -360,7 +360,7 @@ def _load_bundle(bundle_path: Path) -> tuple[dict, dict[str, bytes]]:
     for entry in entries:
         filename = entry.get("file")
         if not isinstance(filename, str) or not filename or Path(filename).name != filename:
-            raise typer.Exit(f"Invalid bundle filename: {filename!r}")
+            raise SystemExit(f"Invalid bundle filename: {filename!r}")
         entry_path = bundle_path / filename
         if entry_path.is_file():
             files[filename] = entry_path.read_bytes()

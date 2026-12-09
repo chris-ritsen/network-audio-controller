@@ -22,7 +22,7 @@ def _normalize_no_args_exit_code(command: click.Command) -> None:
         return original_parse_args(ctx, args)
 
     command.parse_args = parse_args
-    command._netaudio_normalized_no_args_exit = True
+    setattr(command, "_netaudio_normalized_no_args_exit", True)
 
 
 def subcommands(command) -> dict:

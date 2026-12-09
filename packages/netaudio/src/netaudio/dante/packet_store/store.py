@@ -11,7 +11,7 @@ import zlib
 from dataclasses import dataclass
 
 from netaudio.dante.dissection.header import parse_packet_header
-from netaudio.dante.packet_store.payloads import decompress_payload
+from netaudio.dante.packet_store.payloads import decompress_payload, extract_evidence_packet_ids
 from netaudio.dante.packet_store.queries import PacketStoreQueries
 
 logger = logging.getLogger("netaudio")
@@ -67,6 +67,13 @@ class PacketRecord:
     src_ip: str | None = None
     src_port: int | None = None
     timestamp_ns: int | None = None
+
+
+def _inserted(cursor: sqlite3.Cursor) -> int:
+    identifier = cursor.lastrowid
+    if identifier is None:
+        raise RuntimeError("insert returned no row identifier")
+    return identifier
 
 
 class PacketStore(PacketStoreQueries):
@@ -255,7 +262,7 @@ class PacketStore(PacketStoreQueries):
             ),
         )
         self._conn.commit()
-        return int(cursor.lastrowid)
+        return _inserted(cursor)
 
     def end_session(
         self,
@@ -344,7 +351,7 @@ class PacketStore(PacketStoreQueries):
             ),
         )
         self._conn.commit()
-        return int(cursor.lastrowid)
+        return _inserted(cursor)
 
     def get_session(self, session_id: int) -> dict | None:
         row = self._conn.execute(
@@ -383,7 +390,7 @@ class PacketStore(PacketStoreQueries):
         rows = self._conn.execute(
             "SELECT * FROM capture_sessions WHERE ended_ns IS NULL ORDER BY started_ns DESC"
         ).fetchall()
-        return [self._decode_session_row(row) for row in rows if row]
+        return [session for row in rows if (session := self._decode_session_row(row))]
 
     def link_packet_to_session(self, packet_id: int, session_id: int) -> None:
         try:
@@ -431,6 +438,10 @@ class PacketStore(PacketStoreQueries):
             result = self._decode_session_row(row)
             items.append(result)
         return items
+
+    def get_session_evidence_count(self, session_id: int) -> int:
+        markers = self.get_markers(session_id, marker_types=["evidence"])
+        return len(extract_evidence_packet_ids(markers))
 
     def get_markers(
         self,
@@ -537,7 +548,7 @@ class PacketStore(PacketStoreQueries):
             ),
         )
         self._conn.commit()
-        return int(cursor.lastrowid)
+        return _inserted(cursor)
 
     def _decode_artifact_row(self, row) -> dict | None:
         if not row:

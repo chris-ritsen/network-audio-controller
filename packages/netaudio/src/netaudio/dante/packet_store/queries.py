@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import datetime
 import os
+import sqlite3
 from dataclasses import dataclass
 
 from netaudio.dante.packet_store.payloads import (
     SESSION_MEMBERSHIP_SQL,
     decompress_payload,
-    extract_evidence_packet_ids,
 )
 from netaudio.dante.packet_store.payloads import (
     safe_name as _safe_name,
@@ -38,15 +38,18 @@ class PacketQuery:
 
 
 class PacketStoreQueries:
-    def _decode_packet_row(self, row):
-        if not row:
-            return None
+    _conn: sqlite3.Connection
+
+    def _decode_packet_row(self, row) -> dict | None:
+        return self._decoded_packet(row) if row else None
+
+    def _decode_packet_rows(self, rows) -> list[dict]:
+        return [self._decoded_packet(row) for row in rows]
+
+    def _decoded_packet(self, row) -> dict:
         result = dict(row)
         result["payload"] = decompress_payload(result.get("payload"))
         return result
-
-    def _decode_packet_rows(self, rows):
-        return [self._decode_packet_row(row) for row in rows]
 
     def get_packet(self, packet_id):
         row = self._conn.execute("SELECT * FROM packets WHERE id = ?", (packet_id,)).fetchone()
@@ -70,7 +73,7 @@ class PacketStoreQueries:
 
         pairs = []
         for row in self._conn.execute(query, params).fetchall():
-            request = self._decode_packet_row(row)
+            request = self._decoded_packet(row)
             response_row = self._conn.execute("SELECT * FROM packets WHERE id = ?", (request["resp_id"],)).fetchone()
             if response_row:
                 pairs.append((request, self._decode_packet_row(response_row)))
@@ -88,10 +91,6 @@ class PacketStoreQueries:
             params.append(end_ns)
         row = self._conn.execute(query, params).fetchone()
         return int(row["count"]) if row else 0
-
-    def get_session_evidence_count(self, session_id: int) -> int:
-        markers = self.get_markers(session_id, marker_types=["evidence"])
-        return len(extract_evidence_packet_ids(markers))
 
     def _apply_packet_filters(self, query: str, params: list, filters: PacketQuery) -> tuple[str, list]:
         if filters.device_ip:
@@ -209,7 +208,7 @@ class PacketStoreQueries:
         if not row:
             return None
 
-        row = self._decode_packet_row(row)
+        row = self._decoded_packet(row)
         os.makedirs(output_dir, exist_ok=True)
 
         timestamp = datetime.datetime.fromtimestamp(row["timestamp_ns"] / 1e9)

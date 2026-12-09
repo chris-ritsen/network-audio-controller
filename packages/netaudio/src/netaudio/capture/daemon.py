@@ -8,8 +8,8 @@ import os
 import socket
 import struct
 import sys
+from typing import Any
 import time
-import traceback
 from dataclasses import dataclass
 from threading import Event, Thread
 
@@ -28,9 +28,7 @@ try:
     from redis.exceptions import RedisError
 except ImportError:
     Redis = None
-
-    class RedisError(Exception):
-        pass
+    RedisError = OSError
 
 
 REDIS_ERRORS: tuple[type[BaseException], ...] = (OSError, RedisError)
@@ -48,7 +46,7 @@ from netaudio.icons import icon
 _LAST_REDIS_ERROR: str | None = None
 
 
-_redis_client_cache: dict[str, "Redis"] = {}
+_redis_client_cache: dict[str, Any] = {}
 
 
 def _resolve_host_ipv4(hostname: str) -> str:
@@ -57,7 +55,7 @@ def _resolve_host_ipv4(hostname: str) -> str:
     try:
         results = _socket.getaddrinfo(hostname, None, _socket.AF_INET, _socket.SOCK_STREAM)
         if results:
-            return results[0][4][0]
+            return str(results[0][4][0])
     except _socket.gaierror as exception:
         logger.warning(f"Could not resolve {hostname}: {exception}")
     return hostname
@@ -173,7 +171,7 @@ def _print_packet_line(line: PacketLine, dump=False, dissect_mode=False):
     size = len(line.payload)
     info_str = _label_packet(line.payload, include_code=True)
     if not info_str:
-        info_str = PORT_LABELS.get(line.destination_port) or PORT_LABELS.get(line.source_port, "")
+        info_str = PORT_LABELS.get(line.destination_port or 0) or PORT_LABELS.get(line.source_port or 0, "")
 
     direction = line.direction
     arrow = "->" if direction == "request" else "<-" if direction == "response" else "**"
@@ -292,7 +290,7 @@ class CaptureDaemon:
             payload_hex = ""
             payload_len = 0
 
-        event = {
+        event: dict[Any, Any] = {
             "event": "packet",
             "packet_id": str(packet_id),
             "source_host": self._source_host,
@@ -330,7 +328,7 @@ class CaptureDaemon:
         if timestamp_ns is None:
             timestamp_ns = time.time_ns()
 
-        event = {
+        event: dict[Any, Any] = {
             "event": "marker",
             "source_host": self._source_host,
             "timestamp_ns": str(timestamp_ns),
@@ -448,10 +446,6 @@ class CaptureDaemon:
                     if self.stop_event.is_set():
                         break
                     print(f"Capture: Socket error on {group}:{port}: {exception}", file=sys.stderr)
-                    time.sleep(1)
-                except OSError as exception:
-                    print(f"Capture: Error on {group}:{port}: {exception}", file=sys.stderr)
-                    traceback.print_exc()
                     time.sleep(1)
         except OSError as exception:
             print(f"Capture: Failed to bind multicast {group}:{port}: {exception}", file=sys.stderr)

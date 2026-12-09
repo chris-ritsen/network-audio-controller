@@ -4,13 +4,10 @@ import os
 import sys
 from pathlib import Path
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ImportError:
-    try:
-        import tomli as tomllib
-    except ImportError:
-        tomllib = None
+else:
+    import tomli as tomllib
 
 from netaudio.dante.packet_store import DEFAULT_DB_PATH
 
@@ -75,8 +72,6 @@ def load_config_document(config_path: Path | None = None) -> dict:
     config_path = config_path or default_config_path()
     if not config_path.exists():
         return {}
-    if tomllib is None:
-        raise ValueError("TOML parser unavailable. Install 'tomli' or use Python 3.11+.")
     try:
         data = tomllib.loads(config_path.read_text())
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exception:
@@ -149,15 +144,9 @@ def set_config_value(key: str, value: str | None) -> Path:
 
     lines = config_path.read_text().splitlines(keepends=True)
 
-    if tomllib is not None:
-        data = tomllib.loads(config_path.read_text())
-        active_profile = data.get("active_profile")
-        if active_profile:
-            section_header = f"[profiles.{active_profile}]"
-        else:
-            section_header = None
-    else:
-        section_header = None
+    data = tomllib.loads(config_path.read_text())
+    active_profile = data.get("active_profile")
+    section_header = f"[profiles.{active_profile}]" if active_profile else None
 
     target_section_found = section_header is None
     key_pattern = f"{key} ="

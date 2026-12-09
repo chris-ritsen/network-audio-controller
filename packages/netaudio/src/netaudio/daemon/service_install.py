@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 import os
 import plistlib
 import shutil
@@ -148,7 +149,10 @@ def running_under_systemd() -> bool:
     return bool(os.environ.get("NOTIFY_SOCKET"))
 
 
-async def _systemd_manager():
+async def _systemd_manager() -> tuple[Any, Any]:
+    if sys.platform != "linux":
+        raise RuntimeError("systemd is only available on Linux")
+
     from dbus_fast import BusType
     from dbus_fast.aio import MessageBus
 

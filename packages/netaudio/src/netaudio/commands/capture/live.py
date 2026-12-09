@@ -218,7 +218,7 @@ def _resolve_redis_for_capture(
     )
     if client is None:
         detail = f" ({capture_daemon._LAST_REDIS_ERROR})" if capture_daemon._LAST_REDIS_ERROR else ""
-        raise typer.Exit(f"Redis is not available with the provided settings{detail}.")
+        raise SystemExit(f"Redis is not available with the provided settings{detail}.")
     return client
 
 
@@ -376,7 +376,7 @@ def replay(
     profile_cfg, _ = _load_capture_profile(config, profile)
     resolved_db = _resolve_db_from_config(db, profile_cfg)
     store = PacketStore(db_path=resolved_db)
-    resolved_interface = interface or _default_interface()
+    resolved_interface = interface or _default_interface()[0]
 
     try:
         asyncio.run(_replay_packet(id, store, resolved_interface, duration, dump=dump))

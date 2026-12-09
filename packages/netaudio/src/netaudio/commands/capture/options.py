@@ -17,14 +17,14 @@ def _normalize_marker_type(marker_type: str | None, *, strict: bool = True) -> s
     try:
         return normalize_marker_type(marker_type, strict=strict)
     except ValueError as exception:
-        raise typer.Exit(str(exception))
+        raise SystemExit(str(exception))
 
 
 def _normalize_marker_label(label: str) -> str:
     try:
         return normalize_marker_label(label)
     except ValueError as exception:
-        raise typer.Exit(str(exception))
+        raise SystemExit(str(exception))
 
 
 def _default_provenance_output_dir() -> Path:
@@ -159,11 +159,11 @@ def _parse_config_int(value, field_name: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool):
-        raise typer.Exit(f"Invalid integer for {field_name} in capture config: {value!r}")
+        raise SystemExit(f"Invalid integer for {field_name} in capture config: {value!r}")
     try:
         return int(value)
     except (TypeError, ValueError):
-        raise typer.Exit(f"Invalid integer for {field_name} in capture config: {value!r}")
+        raise SystemExit(f"Invalid integer for {field_name} in capture config: {value!r}")
 
 
 def _parse_config_bool(value, field_name: str) -> bool | None:
@@ -177,7 +177,7 @@ def _parse_config_bool(value, field_name: str) -> bool | None:
             return True
         if token in {"0", "false", "no", "off"}:
             return False
-    raise typer.Exit(f"Invalid boolean for {field_name} in capture config: {value!r}")
+    raise SystemExit(f"Invalid boolean for {field_name} in capture config: {value!r}")
 
 
 def _load_capture_profile(config: str | None, profile: str | None) -> tuple[dict, Path]:
@@ -186,7 +186,7 @@ def _load_capture_profile(config: str | None, profile: str | None) -> tuple[dict
     try:
         return load_capture_profile(config, profile)
     except ValueError as exception:
-        raise typer.Exit(str(exception))
+        raise SystemExit(str(exception))
 
 
 def _resolve_db_from_config(db: str | None, profile_cfg: dict) -> str:
@@ -281,7 +281,7 @@ def _require_positive_session_id(value: int | None, option_name: str) -> None:
     if value is None:
         return
     if int(value) <= 0:
-        raise typer.Exit(f"{option_name} must be > 0.")
+        raise SystemExit(f"{option_name} must be > 0.")
 
 
 def _resolve_session_reference(
@@ -292,19 +292,19 @@ def _resolve_session_reference(
     default_selector: str | None = None,
 ) -> tuple[int, dict]:
     if session_id is not None and session:
-        raise typer.Exit("Use either --id or --session, not both.")
+        raise SystemExit("Use either --id or --session, not both.")
 
     resolved_session: dict | None = None
     if session_id is not None:
         _require_positive_session_id(session_id, "--id")
         resolved_session = store.get_session(int(session_id))
         if not resolved_session:
-            raise typer.Exit(f"Capture: Session #{session_id} not found.")
+            raise SystemExit(f"Capture: Session #{session_id} not found.")
         return int(resolved_session["id"]), resolved_session
 
     selector = (session or default_selector or "").strip()
     if not selector:
-        raise typer.Exit("Session reference is required. Use --id or --session.")
+        raise SystemExit("Session reference is required. Use --id or --session.")
 
     lower = selector.lower()
     if lower in {"latest", "last"}:
@@ -319,7 +319,7 @@ def _resolve_session_reference(
         resolved_session = store.find_session_by_name(selector, active_only=False)
 
     if not resolved_session:
-        raise typer.Exit(f"Capture: session {selector!r} not found.")
+        raise SystemExit(f"Capture: session {selector!r} not found.")
     return int(resolved_session["id"]), resolved_session
 
 
@@ -335,13 +335,13 @@ def _resolve_marker_window(
     if from_label:
         start_ns = store.get_marker_timestamp(session_id, _normalize_marker_label(from_label), latest=False)
         if start_ns is None:
-            raise typer.Exit(f"Capture: marker label {from_label!r} not found in session #{session_id}.")
+            raise SystemExit(f"Capture: marker label {from_label!r} not found in session #{session_id}.")
     if to_label:
         end_ns = store.get_marker_timestamp(session_id, _normalize_marker_label(to_label), latest=True)
         if end_ns is None:
-            raise typer.Exit(f"Capture: marker label {to_label!r} not found in session #{session_id}.")
+            raise SystemExit(f"Capture: marker label {to_label!r} not found in session #{session_id}.")
     if start_ns is not None and end_ns is not None and start_ns > end_ns:
-        raise typer.Exit(
+        raise SystemExit(
             f"Capture: invalid marker window ({from_label!r} occurs after {to_label!r}) in session #{session_id}."
         )
     return start_ns, end_ns
