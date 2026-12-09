@@ -532,10 +532,7 @@ const EVENT_STREAM_PATH =
 
 export function receiveEvent(payload) {
   applyEvent(payload);
-  if (
-    payload.event !== "meter_values" &&
-    payload.event !== "shure_meter_values"
-  ) {
+  if (payload.event === "monitoring_event") {
     recordEvent(payload);
   }
 }
