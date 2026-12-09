@@ -9,10 +9,14 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures_core::Stream;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 pub fn router(model: Arc<ReadModel>) -> Router {
     Router::new()
@@ -79,7 +83,9 @@ async fn events(
     let receiver = model.subscribe(options)?;
     let caller = Caller::current();
     let body = if caller.is_owner() {
-        Body::from_stream(receiver.map(|event| Ok::<_, Infallible>(event.encoded)))
+        Body::from_stream(
+            with_keepalive(receiver.map(|event| event.encoded)).map(Ok::<_, Infallible>),
+        )
     } else {
         let ended: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = match &caller {
             Caller::Session(session) => {
@@ -96,17 +102,19 @@ async fn events(
         };
         let mut filter = EventFilter::new(caller);
         Body::from_stream(
-            receiver
-                .map(move |event| match filter.apply(&event) {
-                    Filtered::Keep => Some(Some(event.encoded)),
-                    Filtered::Replace(encoded) => Some(Some(encoded)),
-                    Filtered::Resynchronize => None,
-                    Filtered::Skip => Some(None),
-                })
-                .take_while(|item| std::future::ready(item.is_some()))
-                .filter_map(|item| std::future::ready(item.flatten()))
-                .take_until(ended)
-                .map(Ok::<_, Infallible>),
+            with_keepalive(
+                receiver
+                    .map(move |event| match filter.apply(&event) {
+                        Filtered::Keep => Some(Some(event.encoded)),
+                        Filtered::Replace(encoded) => Some(Some(encoded)),
+                        Filtered::Resynchronize => None,
+                        Filtered::Skip => Some(None),
+                    })
+                    .take_while(|item| std::future::ready(item.is_some()))
+                    .filter_map(|item| std::future::ready(item.flatten()))
+                    .take_until(ended),
+            )
+            .map(Ok::<_, Infallible>),
         )
     };
     let mut response = body.into_response();
@@ -118,6 +126,18 @@ async fn events(
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(response)
+}
+
+fn with_keepalive(
+    events: impl Stream<Item = Bytes> + Send + 'static,
+) -> impl Stream<Item = Bytes> + Send {
+    futures_util::stream::unfold(Box::pin(events), |mut events| async move {
+        match tokio::time::timeout(KEEPALIVE_INTERVAL, events.next()).await {
+            Ok(Some(event)) => Some((event, events)),
+            Ok(None) => None,
+            Err(_) => Some((Bytes::from_static(b": keepalive\n\n"), events)),
+        }
+    })
 }
 
 pub fn json_bytes(bytes: Bytes) -> Response {
