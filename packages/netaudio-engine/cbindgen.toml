@@ -11,5 +11,5 @@ rename_variants = "ScreamingSnakeCase"
 prefix_with_name = true
 
 [export]
-include = ["NetaudioEngineStatus"]
+include = ["NetaudioEngineReply", "NetaudioEngineStatus"]
 item_types = ["enums", "functions"]

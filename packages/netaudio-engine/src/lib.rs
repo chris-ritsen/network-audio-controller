@@ -3,10 +3,12 @@
 use anyhow::{Context, Result};
 use netaudio_daemon::configuration::Configuration;
 use netaudio_daemon::runtime::{self, RuntimeOptions};
-use std::ffi::{c_char, CStr};
-use std::net::SocketAddr;
+use netaudio_daemon::transport::Local;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,6 +20,8 @@ const WORKER_THREADS: usize = 2;
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static LOGGING: Once = Once::new();
+static REQUESTS: Mutex<BTreeMap<u64, CancellationToken>> = Mutex::new(BTreeMap::new());
+static REQUEST_IDENTIFIER: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
 pub enum NetaudioEngineStatus {
@@ -26,9 +30,60 @@ pub enum NetaudioEngineStatus {
     Failed = 2,
 }
 
+#[repr(C)]
+pub enum NetaudioEngineReply {
+    Head = 0,
+    Body = 1,
+    Finished = 2,
+    Failed = 3,
+}
+
 struct Engine {
     cancellation: CancellationToken,
+    executor: tokio::runtime::Handle,
+    local: Local,
     thread: JoinHandle<()>,
+}
+
+struct Delivery {
+    context: *mut c_void,
+    finished: bool,
+    identifier: u64,
+    receiver: unsafe extern "C" fn(*mut c_void, NetaudioEngineReply, u16, *const u8, usize),
+}
+
+unsafe impl Send for Delivery {}
+unsafe impl Sync for Delivery {}
+
+impl Delivery {
+    fn send(&self, reply: NetaudioEngineReply, status: u16, bytes: &[u8]) {
+        unsafe { (self.receiver)(self.context, reply, status, bytes.as_ptr(), bytes.len()) };
+    }
+
+    fn finish(&mut self, outcome: Result<()>) {
+        self.finished = true;
+
+        match outcome {
+            Ok(()) => self.send(NetaudioEngineReply::Finished, 0, &[]),
+            Err(error) => self.send(
+                NetaudioEngineReply::Failed,
+                0,
+                format!("{error:#}").as_bytes(),
+            ),
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Ok(mut requests) = REQUESTS.lock() {
+            requests.remove(&self.identifier);
+        }
+
+        if !self.finished {
+            self.send(NetaudioEngineReply::Failed, 0, b"The engine stopped");
+        }
+    }
 }
 
 impl Engine {
@@ -44,11 +99,10 @@ impl Engine {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn netaudio_engine_start(
     directory: *const c_char,
-    port: *mut u16,
     message: *mut c_char,
     capacity: usize,
 ) -> NetaudioEngineStatus {
-    if directory.is_null() || port.is_null() {
+    if directory.is_null() {
         return NetaudioEngineStatus::InvalidArgument;
     }
 
@@ -58,10 +112,7 @@ pub unsafe extern "C" fn netaudio_engine_start(
     let directory = PathBuf::from(directory);
 
     match catch_unwind(AssertUnwindSafe(|| start(&directory))) {
-        Ok(Ok(address)) => {
-            unsafe { port.write(address.port()) };
-            NetaudioEngineStatus::Ok
-        }
+        Ok(Ok(())) => NetaudioEngineStatus::Ok,
         Ok(Err(error)) => {
             unsafe { describe(&format!("{error:#}"), message, capacity) };
             NetaudioEngineStatus::Failed
@@ -83,6 +134,82 @@ pub extern "C" fn netaudio_engine_stop() {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn netaudio_engine_request(
+    method: *const c_char,
+    target: *const c_char,
+    headers: *const c_char,
+    body: *const u8,
+    length: usize,
+    context: *mut c_void,
+    receiver: unsafe extern "C" fn(*mut c_void, NetaudioEngineReply, u16, *const u8, usize),
+) -> u64 {
+    if method.is_null() || target.is_null() || headers.is_null() || (body.is_null() && length != 0)
+    {
+        return 0;
+    }
+
+    let (Ok(method), Ok(target), Ok(headers)) = (
+        unsafe { CStr::from_ptr(method) }.to_str(),
+        unsafe { CStr::from_ptr(target) }.to_str(),
+        unsafe { CStr::from_ptr(headers) }.to_str(),
+    ) else {
+        return 0;
+    };
+    let method = method.to_owned();
+    let target = target.to_owned();
+    let headers: Vec<_> = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect();
+    let body = if length == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(body, length) }.to_vec()
+    };
+    let Ok(engine) = ENGINE.lock() else {
+        return 0;
+    };
+    let Some(engine) = engine.as_ref() else {
+        return 0;
+    };
+    let Ok(mut requests) = REQUESTS.lock() else {
+        return 0;
+    };
+    let identifier = REQUEST_IDENTIFIER.fetch_add(1, Ordering::Relaxed);
+    let cancellation = engine.cancellation.child_token();
+    requests.insert(identifier, cancellation.clone());
+    drop(requests);
+    let local = engine.local.clone();
+    let mut delivery = Delivery {
+        context,
+        finished: false,
+        identifier,
+        receiver,
+    };
+    engine.executor.spawn(async move {
+        let outcome = tokio::select! {
+            _ = cancellation.cancelled() => Err(anyhow::anyhow!("The request was cancelled")),
+            outcome = respond(&local, &method, &target, &headers, body, &delivery) => outcome,
+        };
+        delivery.finish(outcome);
+    });
+    identifier
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn netaudio_engine_cancel(request: u64) {
+    let cancellation = REQUESTS
+        .lock()
+        .ok()
+        .and_then(|requests| requests.get(&request).cloned());
+
+    if let Some(cancellation) = cancellation {
+        cancellation.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn netaudio_engine_running() -> bool {
     ENGINE.lock().is_ok_and(|engine| {
         engine
@@ -97,7 +224,7 @@ pub extern "C" fn netaudio_engine_network_changed() {
     netaudio_daemon::network::interfaces_changed();
 }
 
-fn start(directory: &Path) -> Result<SocketAddr> {
+fn start(directory: &Path) -> Result<()> {
     let mut engine = ENGINE
         .lock()
         .map_err(|_| anyhow::anyhow!("The engine state is unusable after a panic"))?;
@@ -141,12 +268,14 @@ fn start(directory: &Path) -> Result<SocketAddr> {
         .context("start the engine thread")?;
 
     match reported.recv_timeout(START_DEADLINE) {
-        Ok(Ok(address)) => {
+        Ok(Ok((local, executor))) => {
             *engine = Some(Engine {
                 cancellation,
+                executor,
+                local,
                 thread,
             });
-            Ok(address)
+            Ok(())
         }
         Ok(Err(error)) => {
             let _ = thread.join();
@@ -155,15 +284,42 @@ fn start(directory: &Path) -> Result<SocketAddr> {
         Err(_) => {
             cancellation.cancel();
             let _ = thread.join();
-            anyhow::bail!("The engine did not start listening in time")
+            anyhow::bail!("The engine did not start in time")
         }
     }
+}
+
+async fn respond(
+    local: &Local,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    delivery: &Delivery,
+) -> Result<()> {
+    let mut reply = local.request(method, target, headers, body).await?;
+    let mut head = String::new();
+
+    for (name, value) in &reply.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push('\n');
+    }
+
+    delivery.send(NetaudioEngineReply::Head, reply.status, head.as_bytes());
+
+    while let Some(chunk) = reply.chunk().await? {
+        delivery.send(NetaudioEngineReply::Body, 0, &chunk);
+    }
+
+    Ok(())
 }
 
 fn serve(
     configuration: Configuration,
     cancellation: CancellationToken,
-    report: mpsc::Sender<Result<SocketAddr>>,
+    report: mpsc::Sender<Result<(Local, tokio::runtime::Handle)>>,
 ) {
     let executor = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKER_THREADS)
@@ -178,12 +334,11 @@ fn serve(
     };
 
     executor.block_on(async {
-        let (listening, listened) = tokio::sync::oneshot::channel();
+        let (serving, served) = tokio::sync::oneshot::channel();
         let engine = runtime::run(
             configuration,
             RuntimeOptions {
-                embedded: true,
-                listening: Some(listening),
+                embedded: Some(serving),
                 ..RuntimeOptions::default()
             },
             cancellation,
@@ -192,15 +347,15 @@ fn serve(
 
         tokio::select! {
             biased;
-            address = listened => {
-                if let Ok(address) = address {
-                    let _ = report.send(Ok(address));
+            local = served => {
+                if let Ok(local) = local {
+                    let _ = report.send(Ok((local, tokio::runtime::Handle::current())));
                 }
             }
             result = &mut engine => {
                 let _ = report.send(Err(result
                     .err()
-                    .unwrap_or_else(|| anyhow::anyhow!("The engine stopped before it was listening"))));
+                    .unwrap_or_else(|| anyhow::anyhow!("The engine stopped before it was serving"))));
                 return;
             }
         }

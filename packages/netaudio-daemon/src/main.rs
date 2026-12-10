@@ -112,9 +112,8 @@ async fn run(arguments: Arguments) -> Result<()> {
         RuntimeOptions {
             capture: arguments.capture,
             dissect: arguments.dissect,
-            embedded: false,
+            embedded: None,
             interface: arguments.interface,
-            listening: None,
             port: arguments.port,
             private: arguments.private,
         },

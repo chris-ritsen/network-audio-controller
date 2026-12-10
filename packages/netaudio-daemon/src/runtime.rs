@@ -10,7 +10,7 @@ use crate::network::selection::Selection;
 use crate::network::NetworkMonitor;
 use crate::preferences::Preferences;
 use crate::state::ReadModel;
-use crate::transport::{generated, Listener, ListenerOptions, TlsIdentity};
+use crate::transport::{generated, Listener, ListenerOptions, Local, TlsIdentity};
 use anyhow::{ensure, Context, Result};
 use axum::extract::{Extension, State};
 use axum::middleware;
@@ -39,9 +39,8 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
 pub struct RuntimeOptions {
     pub capture: bool,
     pub dissect: bool,
-    pub embedded: bool,
+    pub embedded: Option<oneshot::Sender<Local>>,
     pub interface: Option<String>,
-    pub listening: Option<oneshot::Sender<SocketAddr>>,
     pub port: Option<u16>,
     pub private: bool,
 }
@@ -56,11 +55,12 @@ pub async fn run(
     options: RuntimeOptions,
     cancellation: CancellationToken,
 ) -> Result<()> {
-    let announces = options.private && !options.embedded;
-    let listening = options.listening;
+    let serving = options.embedded;
+    let embedded = serving.is_some();
+    let announces = options.private && !embedded;
     let options = RuntimeOptions {
-        listening: None,
-        private: options.private || options.embedded,
+        embedded: None,
+        private: options.private || embedded,
         ..options
     };
     let mcp_enabled = !options.private && configuration.mcp_enabled()?;
@@ -315,7 +315,7 @@ pub async fn run(
         information,
         cancellation: cancellation.clone(),
     });
-    let sessions = Arc::new(crate::managed::sessions::Sessions::new(!options.embedded));
+    let sessions = Arc::new(crate::managed::sessions::Sessions::new(!embedded));
     let mut router = inventory::router(Arc::clone(&model))
         .merge(crate::http::host_audio::router(host_audio.clone()))
         .merge(crate::http::host_audio::signal_router(signal))
@@ -376,12 +376,18 @@ pub async fn run(
             crate::http::caller::identify,
         ))
         .layer(middleware::from_fn(crate::http::origin::protect));
-    let plain = Listener::bind(
-        http_address(port, identity.is_some() || options.private),
-        None,
-        ListenerOptions::default(),
-    )
-    .await?;
+    let plain = if embedded {
+        None
+    } else {
+        Some(
+            Listener::bind(
+                http_address(port, identity.is_some() || options.private),
+                None,
+                ListenerOptions::default(),
+            )
+            .await?,
+        )
+    };
     let encrypted = match (&settings, &identity) {
         (Some(settings), Some(identity)) => Some(
             Listener::bind(
@@ -468,12 +474,18 @@ pub async fn run(
     tasks.spawn(monitoring_worker.run(meter_packets, lifetime.clone()));
     tasks.spawn(monitoring.run(packets, lifetime.clone(), snapshots.clone()));
     tasks.spawn(heartbeats.run(heartbeat_packets, lifetime.clone(), snapshots.clone()));
-    let address = plain.local_address()?;
-    tracing::info!(%address, "native HTTP listener ready");
-    tasks.spawn(plain.serve(router.clone(), lifetime.clone()));
+    let address = match plain {
+        Some(plain) => {
+            let address = plain.local_address()?;
+            tracing::info!(%address, "native HTTP listener ready");
+            tasks.spawn(plain.serve(router.clone(), lifetime.clone()));
+            Some(address)
+        }
+        None => None,
+    };
 
-    if let Some(listening) = listening {
-        let _ = listening.send(address);
+    if let Some(serving) = serving {
+        let _ = serving.send(Local::new(router.clone()));
     }
 
     if let Some(encrypted) = encrypted {
@@ -501,14 +513,14 @@ pub async fn run(
     .await
     .context("Daemon initialization exceeded its deadline")
     .and_then(|result| result);
-    let initialization = match initialization {
-        Ok(()) if announces => {
+    let initialization = match (initialization, address) {
+        (Ok(()), Some(address)) if announces => {
             tokio::select! {
                 _ = cancellation.cancelled() => Ok(()),
                 _ = settle(devices.progress(), managed.startup_finished()) => announce(address),
             }
         }
-        other => other,
+        (other, _) => other,
     };
     let outcome = match initialization {
         Err(error) => Err(error),
