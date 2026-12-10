@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use netaudio_daemon::configuration::Configuration;
-use netaudio_daemon::runtime::{self, RuntimeOptions};
+use netaudio_daemon::runtime::{self, Embedded, RuntimeOptions};
 use netaudio_daemon::transport::Local;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 const SETTINGS: &str = "[daemon]\nevent_journal_path = \"event_journal.sqlite\"\nlevel_history_path = \"level_history.sqlite\"\nshure_memory_path = \"shure_devices.json\"\n";
 const START_DEADLINE: Duration = Duration::from_secs(30);
-const WORKER_THREADS: usize = 2;
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static LOGGING: Once = Once::new();
@@ -43,6 +42,14 @@ struct Engine {
     executor: tokio::runtime::Handle,
     local: Local,
     thread: JoinHandle<()>,
+}
+
+struct Plan {
+    deadline: Option<Duration>,
+    interface: Option<String>,
+    owner: bool,
+    settled: bool,
+    worker_threads: usize,
 }
 
 struct Delivery {
@@ -111,16 +118,31 @@ pub unsafe extern "C" fn netaudio_engine_start(
     };
     let directory = PathBuf::from(directory);
 
-    match catch_unwind(AssertUnwindSafe(|| start(&directory))) {
-        Ok(Ok(())) => NetaudioEngineStatus::Ok,
-        Ok(Err(error)) => {
-            unsafe { describe(&format!("{error:#}"), message, capacity) };
-            NetaudioEngineStatus::Failed
-        }
-        Err(_) => {
-            unsafe { describe("The engine panicked while starting", message, capacity) };
-            NetaudioEngineStatus::Failed
-        }
+    unsafe { report(|| start_contained(&directory), message, capacity) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn netaudio_engine_start_configured(
+    configuration: *const c_char,
+    profile: *const c_char,
+    interface: *const c_char,
+    message: *mut c_char,
+    capacity: usize,
+) -> NetaudioEngineStatus {
+    let (Ok(configuration), Ok(profile), Ok(interface)) = (
+        unsafe { optional(configuration) },
+        unsafe { optional(profile) },
+        unsafe { optional(interface) },
+    ) else {
+        return NetaudioEngineStatus::InvalidArgument;
+    };
+
+    unsafe {
+        report(
+            || start_configured(configuration.map(PathBuf::from), profile, interface),
+            message,
+            capacity,
+        )
     }
 }
 
@@ -224,7 +246,78 @@ pub extern "C" fn netaudio_engine_network_changed() {
     netaudio_daemon::network::interfaces_changed();
 }
 
-fn start(directory: &Path) -> Result<()> {
+unsafe fn optional(text: *const c_char) -> Result<Option<String>, std::str::Utf8Error> {
+    if text.is_null() {
+        return Ok(None);
+    }
+
+    unsafe { CStr::from_ptr(text) }
+        .to_str()
+        .map(|text| Some(text.to_owned()))
+}
+
+unsafe fn report(
+    start: impl FnOnce() -> Result<()>,
+    message: *mut c_char,
+    capacity: usize,
+) -> NetaudioEngineStatus {
+    match catch_unwind(AssertUnwindSafe(start)) {
+        Ok(Ok(())) => NetaudioEngineStatus::Ok,
+        Ok(Err(error)) => {
+            unsafe { describe(&format!("{error:#}"), message, capacity) };
+            NetaudioEngineStatus::Failed
+        }
+        Err(_) => {
+            unsafe { describe("The engine panicked while starting", message, capacity) };
+            NetaudioEngineStatus::Failed
+        }
+    }
+}
+
+fn start_contained(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("create the engine directory {}", directory.display()))?;
+    let settings = directory.join("config.toml");
+
+    if !settings.exists() {
+        std::fs::write(&settings, SETTINGS)
+            .with_context(|| format!("write the engine settings {}", settings.display()))?;
+    }
+
+    start(
+        Configuration::load(Some(&settings), None)?,
+        Plan {
+            deadline: Some(START_DEADLINE),
+            interface: None,
+            owner: false,
+            settled: false,
+            worker_threads: 2,
+        },
+    )
+}
+
+fn start_configured(
+    configuration: Option<PathBuf>,
+    profile: Option<String>,
+    interface: Option<String>,
+) -> Result<()> {
+    runtime::raise_descriptor_limit();
+    start(
+        Configuration::load(configuration.as_deref(), profile.as_deref())?,
+        Plan {
+            deadline: None,
+            interface,
+            owner: true,
+            settled: true,
+            worker_threads: std::thread::available_parallelism()
+                .context("determine available async executor parallelism")?
+                .get()
+                .min(4),
+        },
+    )
+}
+
+fn start(configuration: Configuration, plan: Plan) -> Result<()> {
     let mut engine = ENGINE
         .lock()
         .map_err(|_| anyhow::anyhow!("The engine state is unusable after a panic"))?;
@@ -247,28 +340,23 @@ fn start(directory: &Path) -> Result<()> {
             )
             .try_init();
     });
-    std::fs::create_dir_all(directory)
-        .with_context(|| format!("create the engine directory {}", directory.display()))?;
-    let settings = directory.join("config.toml");
-
-    if !settings.exists() {
-        std::fs::write(&settings, SETTINGS)
-            .with_context(|| format!("write the engine settings {}", settings.display()))?;
-    }
-
-    let configuration = Configuration::load(Some(&settings), None)?;
+    let deadline = plan.deadline;
     let cancellation = CancellationToken::new();
     let (report, reported) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("netaudio-engine".to_owned())
         .spawn({
             let cancellation = cancellation.clone();
-            move || serve(configuration, cancellation, report)
+            move || serve(configuration, cancellation, report, plan)
         })
         .context("start the engine thread")?;
+    let reported = match deadline {
+        Some(deadline) => reported.recv_timeout(deadline).ok(),
+        None => reported.recv().ok(),
+    };
 
-    match reported.recv_timeout(START_DEADLINE) {
-        Ok(Ok((local, executor))) => {
+    match reported {
+        Some(Ok((local, executor))) => {
             *engine = Some(Engine {
                 cancellation,
                 executor,
@@ -277,11 +365,11 @@ fn start(directory: &Path) -> Result<()> {
             });
             Ok(())
         }
-        Ok(Err(error)) => {
+        Some(Err(error)) => {
             let _ = thread.join();
             Err(error)
         }
-        Err(_) => {
+        None => {
             cancellation.cancel();
             let _ = thread.join();
             anyhow::bail!("The engine did not start in time")
@@ -320,9 +408,10 @@ fn serve(
     configuration: Configuration,
     cancellation: CancellationToken,
     report: mpsc::Sender<Result<(Local, tokio::runtime::Handle)>>,
+    plan: Plan,
 ) {
     let executor = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKER_THREADS)
+        .worker_threads(plan.worker_threads)
         .enable_all()
         .build()
     {
@@ -338,7 +427,12 @@ fn serve(
         let engine = runtime::run(
             configuration,
             RuntimeOptions {
-                embedded: Some(serving),
+                embedded: Some(Embedded {
+                    owner: plan.owner,
+                    serving,
+                    settled: plan.settled,
+                }),
+                interface: plan.interface,
                 ..RuntimeOptions::default()
             },
             cancellation,

@@ -132,6 +132,17 @@ def load_daemon_config() -> dict:
     return daemon_config
 
 
+def load_client_config() -> dict:
+    data = load_config_document()
+    if not data:
+        return {}
+    profile_config, _ = load_capture_profile(None, None)
+    client_config = dict(_as_dict(data.get("client")))
+    if profile_config is not data:
+        client_config.update(_as_dict(profile_config.get("client")))
+    return client_config
+
+
 def set_config_value(key: str, value: str | None) -> Path:
     config_path = default_config_path()
 

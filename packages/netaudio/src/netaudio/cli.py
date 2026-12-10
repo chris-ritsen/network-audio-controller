@@ -150,6 +150,18 @@ def _global_options(
         help="Use only these network interfaces for Dante: names or IPv4 addresses, separated by commas.",
         envvar="NETAUDIO_INTERFACE",
     ),
+    server: Optional[str] = typer.Option(
+        None,
+        "--server",
+        help="Use the NetAudio server at this address instead of this computer, such as https://studio.local:4781.",
+        envvar="NETAUDIO_SERVER",
+    ),
+    server_certificate: Optional[str] = typer.Option(
+        None,
+        "--server-certificate",
+        help='SHA-256 fingerprint of the server certificate to accept, as shown by "netaudio daemon web" there.',
+        envvar="NETAUDIO_SERVER_CERTIFICATE",
+    ),
     ddm_context: Optional[str] = typer.Option(
         None,
         "--context",
@@ -192,6 +204,10 @@ def _global_options(
 
     if interface:
         settings.interface = interface
+    if server:
+        settings.server = server
+    if server_certificate:
+        settings.server_certificate = server_certificate
 
     effective_level = "DEBUG" if debug else log_level.upper()
     numeric_level = getattr(logging, effective_level, None)

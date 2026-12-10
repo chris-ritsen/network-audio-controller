@@ -23,6 +23,12 @@ pub struct Configuration {
 }
 
 #[derive(Clone, Debug)]
+pub struct Backend {
+    pub address: String,
+    pub certificate: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TlsSettings {
     pub primary: CertificatePaths,
     pub named: Option<CertificatePaths>,
@@ -85,6 +91,52 @@ impl Configuration {
 
     pub fn preferences_path(&self) -> Result<PathBuf> {
         Ok(self.directory()?.join(PREFERENCES_FILE))
+    }
+
+    pub fn backend(&self) -> Result<Option<Backend>> {
+        let setting = |key: &str| -> Result<Option<String>> {
+            self.daemon
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .with_context(|| format!("daemon.{key} must be text"))
+                })
+                .transpose()
+        };
+        let certificate = setting("backend_certificate")?;
+
+        match setting("backend")? {
+            Some(address) => Ok(Some(Backend {
+                address,
+                certificate,
+            })),
+            None => {
+                ensure!(
+                    certificate.is_none(),
+                    "daemon.backend_certificate needs daemon.backend"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn port(&self) -> Result<u16> {
+        self.daemon
+            .get("port")
+            .map_or(Ok(DEFAULT_HTTP_PORT), |port| {
+                port.as_integer()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0)
+                    .context("[daemon] port must be an integer from 1 through 65535")
+            })
+    }
+
+    pub fn web(&self) -> Result<bool> {
+        self.daemon.get("web").map_or(Ok(true), |value| {
+            value.as_bool().context("daemon.web must be true or false")
+        })
     }
 
     pub fn mcp_enabled(&self) -> Result<bool> {

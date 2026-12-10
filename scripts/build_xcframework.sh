@@ -53,7 +53,7 @@ MODULEMAP
 
 libraries=()
 for target in aarch64-apple-ios aarch64-apple-ios-macabi aarch64-apple-ios-sim; do
-    cargo build --profile framework --locked --package netaudio-engine --target-dir "$target_directory" --target "$target"
+    cargo rustc --profile framework --locked --package netaudio-engine --lib --crate-type staticlib --target-dir "$target_directory" --target "$target"
     libraries+=(-library "$target_directory/$target/framework/libnetaudio_engine.a" -headers "$headers")
 done
 

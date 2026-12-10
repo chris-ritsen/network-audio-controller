@@ -10,6 +10,7 @@ from netaudio.dante.const import DEFAULT_MULTICAST_METERING_PORT
 logger = logging.getLogger("netaudio")
 
 DEFAULT_DAEMON_PORT = 4780
+DEFAULT_TLS_PORT = 4781
 DEFAULT_INTERFACE = None
 
 
@@ -41,6 +42,9 @@ class AppSettings:
         self._interface: str | None = DEFAULT_INTERFACE
         self.metering_port: int = int(os.environ.get("NETAUDIO_METERING_PORT", DEFAULT_MULTICAST_METERING_PORT))
         self._daemon_port: int | None = None
+        self._server: str | None = os.environ.get("NETAUDIO_SERVER") or None
+        self._server_certificate: str | None = os.environ.get("NETAUDIO_SERVER_CERTIFICATE") or None
+        self._server_configured = False
         self._device_lock_key: bytes | None = None
         lock_key_value = os.environ.get("NETAUDIO_DEVICE_LOCK_KEY")
         if lock_key_value:
@@ -55,6 +59,37 @@ class AppSettings:
     @daemon_port.setter
     def daemon_port(self, value: int | None) -> None:
         self._daemon_port = value
+
+    def _configure_server(self) -> None:
+        if self._server_configured:
+            return
+        self._server_configured = True
+        from netaudio.common.config_loader import load_client_config
+
+        configured = load_client_config()
+        if self._server is None:
+            self._server = configured.get("server") or None
+            if self._server_certificate is None:
+                self._server_certificate = configured.get("server_certificate") or None
+
+    @property
+    def server(self) -> str | None:
+        self._configure_server()
+        return self._server
+
+    @server.setter
+    def server(self, value: str | None) -> None:
+        self._server_configured = True
+        self._server = value
+
+    @property
+    def server_certificate(self) -> str | None:
+        self._configure_server()
+        return self._server_certificate
+
+    @server_certificate.setter
+    def server_certificate(self, value: str | None) -> None:
+        self._server_certificate = value
 
     @property
     def device_lock_key(self) -> bytes | None:

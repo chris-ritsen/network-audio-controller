@@ -3,6 +3,7 @@ pub mod capture;
 pub mod configuration;
 pub mod devices;
 pub mod events;
+pub mod frontend;
 pub mod host_audio;
 pub mod http;
 pub mod managed;

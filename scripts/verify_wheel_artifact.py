@@ -148,12 +148,14 @@ def verify_wheel(wheel: Path, platform_name: str, architecture: str) -> None:
         raise RuntimeError(f"wheel platform tag is {filename_match.group(1)}, expected {expected_tag}")
 
     expected_library = f"netaudio/core/{NATIVE_LIBRARY_NAMES[platform_name]}"
+    expected_engine = f"netaudio/bin/{NATIVE_LIBRARY_NAMES[platform_name].replace('core', 'engine')}"
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
         native_members = [name for name in names if name.endswith((".so", ".dylib", ".dll", ".a", ".lib", ".rlib"))]
-        if native_members != [expected_library]:
+        if sorted(native_members) != sorted([expected_engine, expected_library]):
             raise RuntimeError(
-                f"wheel must contain only {expected_library} as a native library; found {native_members}"
+                f"wheel must contain only {expected_engine} and {expected_library} as native libraries; "
+                f"found {native_members}"
             )
 
         wheel_metadata = [name for name in names if name.endswith(".dist-info/WHEEL")]
@@ -171,6 +173,7 @@ def verify_wheel(wheel: Path, platform_name: str, architecture: str) -> None:
         ):
             raise RuntimeError("wheel does not declare the netaudio console script")
 
+        _verify_native_binary(archive.read(expected_engine), platform_name, architecture)
         _verify_native_binary(archive.read(expected_library), platform_name, architecture)
         for executable in ("netaudio-endpoint", "netaudio-daemon", "netaudio-host-jack", "netaudio-host-pulse"):
             name = executable + (".exe" if platform_name == "windows" else "")

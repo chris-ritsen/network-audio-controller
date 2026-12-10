@@ -26,6 +26,12 @@ NetaudioEngineStatus netaudio_engine_start(const char *directory,
                                            char *message,
                                            uintptr_t capacity);
 
+NetaudioEngineStatus netaudio_engine_start_configured(const char *configuration,
+                                                      const char *profile,
+                                                      const char *interface,
+                                                      char *message,
+                                                      uintptr_t capacity);
+
 void netaudio_engine_stop(void);
 
 uint64_t netaudio_engine_request(const char *method,

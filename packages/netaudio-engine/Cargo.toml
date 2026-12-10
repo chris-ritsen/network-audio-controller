@@ -7,7 +7,7 @@ license.workspace = true
 
 [lib]
 name = "netaudio_engine"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow.workspace = true

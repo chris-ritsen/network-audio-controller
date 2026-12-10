@@ -1,4 +1,4 @@
-mod tls;
+pub(crate) mod tls;
 
 use crate::devices::discovery::DiscoveredService;
 use anyhow::{ensure, Context, Result};

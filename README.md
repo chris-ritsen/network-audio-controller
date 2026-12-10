@@ -270,7 +270,26 @@ command: `-n` matches names (including quoted patterns such as `'avio-*'`),
 IP address.
 
 The CLI uses a running daemon when there is one. Without a daemon, each command
-starts the same engine for as long as the command runs.
+runs the same engine inside the command for as long as it lasts, without opening
+a network port of its own.
+
+To control a NetAudio server on another computer, name it with `--server` or
+`NETAUDIO_SERVER`:
+
+```bash
+netaudio --server https://studio.local:4781 device list
+```
+
+A server that uses its own self-signed certificate is accepted when you also
+give the fingerprint that `netaudio daemon web` prints on that server, with
+`--server-certificate` or `NETAUDIO_SERVER_CERTIFICATE`. To keep the choice,
+add it to the configuration file:
+
+```toml
+[client]
+server = "https://studio.local:4781"
+server_certificate = "AB:CD:..."
+```
 
 ### Channels and routing
 
@@ -356,6 +375,21 @@ are unaffected. The daemon picks up renewed files without a restart.
 
 To serve plain HTTP on the network instead, set `no_ssl = true` under
 `[daemon]`.
+
+The daemon serves the API and the web interface together. To serve the API
+without the web interface, set `web = false` under `[daemon]`. To serve only
+the web interface on one computer and have it use the daemon on another, name
+that daemon as the backend:
+
+```toml
+[daemon]
+backend = "https://studio.local:4781"
+backend_certificate = "AB:CD:..."
+```
+
+`backend_certificate` is the fingerprint that `netaudio daemon web` prints on
+the backend, and is needed only when the backend uses its own self-signed
+certificate. A daemon with a backend does not talk to Dante devices itself.
 
 The daemon can publish device state to Redis for other programs. Install
 `netaudio[redis]` and name the server; without a `[redis]` section the daemon

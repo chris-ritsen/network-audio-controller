@@ -1,5 +1,5 @@
 use crate::authorization::AuthorizationStore;
-use crate::configuration::{http_address, Configuration, DEFAULT_HTTP_PORT};
+use crate::configuration::{http_address, Configuration};
 use crate::devices::{
     discovery,
     registry::{DeviceRegistry, ReadProgress},
@@ -35,14 +35,20 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(12);
 const SETTLE_QUIET: Duration = Duration::from_millis(1500);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
 
+pub struct Embedded {
+    pub owner: bool,
+    pub serving: oneshot::Sender<Local>,
+    pub settled: bool,
+}
+
 #[derive(Default)]
 pub struct RuntimeOptions {
     pub capture: bool,
     pub dissect: bool,
-    pub embedded: Option<oneshot::Sender<Local>>,
+    pub embedded: Option<Embedded>,
     pub interface: Option<String>,
     pub port: Option<u16>,
-    pub private: bool,
+    pub web: bool,
 }
 
 struct ServerState {
@@ -57,13 +63,8 @@ pub async fn run(
 ) -> Result<()> {
     let serving = options.embedded;
     let embedded = serving.is_some();
-    let announces = options.private && !embedded;
-    let options = RuntimeOptions {
-        embedded: None,
-        private: options.private || embedded,
-        ..options
-    };
-    let mcp_enabled = !options.private && configuration.mcp_enabled()?;
+    let owner = serving.as_ref().is_none_or(|serving| serving.owner);
+    let mcp_enabled = !embedded && configuration.mcp_enabled()?;
     let preferences = Arc::new(Preferences::open(configuration.preferences_path()?)?);
     let interface = match options.interface.clone() {
         Some(interface) => Some(interface),
@@ -74,27 +75,13 @@ pub async fn run(
     let every = selection.every();
     let snapshots = selection.dante();
     let initial_network = snapshots.borrow().clone();
-    let port = options.port.map(Ok).unwrap_or_else(|| {
-        if options.private {
-            return Ok(0);
-        }
-
-        configuration
-            .daemon
-            .get("port")
-            .map_or(Ok(DEFAULT_HTTP_PORT), |port| {
-                port.as_integer()
-                    .and_then(|port| u16::try_from(port).ok())
-                    .filter(|port| *port != 0)
-                    .context("[daemon] port must be an integer from 1 through 65535")
-            })
-    })?;
-    ensure!(options.private || port != 0, "daemon port must be nonzero");
-    let settings = if options.private {
-        None
-    } else {
-        configuration.tls()?
+    let port = match options.port {
+        Some(port) => port,
+        None if embedded => 0,
+        None => configuration.port()?,
     };
+    ensure!(embedded || port != 0, "daemon port must be nonzero");
+    let settings = if embedded { None } else { configuration.tls()? };
     let identity = if let Some(settings) = &settings {
         ensure!(
             settings.port != port,
@@ -129,7 +116,7 @@ pub async fn run(
         })
         .transpose()?
         .unwrap_or(configured_metering_port);
-    let metering_port = if options.private {
+    let metering_port = if embedded {
         std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .and_then(|socket| socket.local_addr())
             .context("choose a metering port")?
@@ -153,7 +140,7 @@ pub async fn run(
         Some((observer, worker)) => (Some(observer), Some(worker)),
         None => (None, None),
     };
-    let publication = if options.private {
+    let publication = if embedded {
         None
     } else {
         crate::publication::Publisher::new(&configuration, Arc::clone(&model))?
@@ -183,7 +170,7 @@ pub async fn run(
             &configuration.daemon,
         )?,
         crate::monitoring::journal::model::Thresholds::from_configuration(&configuration.daemon)?,
-        if options.private {
+        if embedded {
             JOURNAL_OWNERSHIP_WAIT
         } else {
             Duration::ZERO
@@ -230,7 +217,7 @@ pub async fn run(
             "transport": "streamable-http",
         }) } else { json!({"enabled": false}) },
     }));
-    let host_audio = if options.private {
+    let host_audio = if embedded {
         None
     } else {
         crate::host_audio::manager::Manager::open(
@@ -258,7 +245,13 @@ pub async fn run(
         identity.as_ref().map(TlsIdentity::subscribe_fingerprint),
         host_audio.is_some(),
     )?;
-    let assets = crate::http::web::WebAssets::open(configuration.directory()?.join("web-assets"))?;
+    let assets = if options.web {
+        Some(crate::http::web::WebAssets::open(
+            configuration.directory()?.join("web-assets"),
+        )?)
+    } else {
+        None
+    };
     let lifetime = cancellation.child_token();
     let _cancel_on_drop = lifetime.clone().drop_guard();
     let meter_streams = crate::monitoring::metering_streams::MeteringStreams::new(
@@ -315,7 +308,7 @@ pub async fn run(
         information,
         cancellation: cancellation.clone(),
     });
-    let sessions = Arc::new(crate::managed::sessions::Sessions::new(!embedded));
+    let sessions = Arc::new(crate::managed::sessions::Sessions::new(owner));
     let mut router = inventory::router(Arc::clone(&model))
         .merge(crate::http::host_audio::router(host_audio.clone()))
         .merge(crate::http::host_audio::signal_router(signal))
@@ -365,11 +358,15 @@ pub async fn run(
                 .route("/shutdown", post(shutdown))
                 .with_state(state),
         )
-        .fallback(|| async { ApiError::not_found("not found") })
-        .layer(middleware::from_fn_with_state(
+        .fallback(|| async { ApiError::not_found("not found") });
+    let router = match assets {
+        Some(assets) => router.layer(middleware::from_fn_with_state(
             assets,
             crate::http::web::serve,
-        ))
+        )),
+        None => router,
+    };
+    let router = router
         .layer(middleware::from_fn(crate::http::versioning::select))
         .layer(middleware::from_fn_with_state(
             sessions,
@@ -381,7 +378,7 @@ pub async fn run(
     } else {
         Some(
             Listener::bind(
-                http_address(port, identity.is_some() || options.private),
+                http_address(port, identity.is_some()),
                 None,
                 ListenerOptions::default(),
             )
@@ -427,7 +424,7 @@ pub async fn run(
     if let Some(publication) = publication {
         tasks.spawn(publication.run(lifetime.clone()));
     }
-    if !options.private
+    if !embedded
         && std::env::var("NETAUDIO_DBUS")
             .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     {
@@ -462,7 +459,7 @@ pub async fn run(
         discovered,
         lifetime.clone(),
         snapshots.clone(),
-        (!options.private).then_some(relay),
+        (!embedded).then_some(relay),
         host_audio.map(|manager| Arc::clone(&manager.peers)),
     ));
     tasks.spawn(Arc::clone(&devices).run(discovery_events));
@@ -474,19 +471,23 @@ pub async fn run(
     tasks.spawn(monitoring_worker.run(meter_packets, lifetime.clone()));
     tasks.spawn(monitoring.run(packets, lifetime.clone(), snapshots.clone()));
     tasks.spawn(heartbeats.run(heartbeat_packets, lifetime.clone(), snapshots.clone()));
-    let address = match plain {
-        Some(plain) => {
-            let address = plain.local_address()?;
-            tracing::info!(%address, "native HTTP listener ready");
-            tasks.spawn(plain.serve(router.clone(), lifetime.clone()));
-            Some(address)
+    if let Some(plain) = plain {
+        tracing::info!(address = %plain.local_address()?, "native HTTP listener ready");
+        tasks.spawn(plain.serve(router.clone(), lifetime.clone()));
+    }
+
+    let waiting = match serving {
+        Some(Embedded {
+            serving,
+            settled: true,
+            ..
+        }) => Some((serving, Local::new(router.clone()))),
+        Some(Embedded { serving, .. }) => {
+            let _ = serving.send(Local::new(router.clone()));
+            None
         }
         None => None,
     };
-
-    if let Some(serving) = serving {
-        let _ = serving.send(Local::new(router.clone()));
-    }
 
     if let Some(encrypted) = encrypted {
         tracing::info!(address = %encrypted.local_address()?, "native HTTPS listener ready");
@@ -513,15 +514,14 @@ pub async fn run(
     .await
     .context("Daemon initialization exceeded its deadline")
     .and_then(|result| result);
-    let initialization = match (initialization, address) {
-        (Ok(()), Some(address)) if announces => {
-            tokio::select! {
-                _ = cancellation.cancelled() => Ok(()),
-                _ = settle(devices.progress(), managed.startup_finished()) => announce(address),
+    if let (Ok(()), Some((serving, local))) = (&initialization, waiting) {
+        tokio::select! {
+            _ = cancellation.cancelled() => {}
+            _ = settle(devices.progress(), managed.startup_finished()) => {
+                let _ = serving.send(local);
             }
         }
-        (other, _) => other,
-    };
+    }
     let outcome = match initialization {
         Err(error) => Err(error),
         Ok(()) => {
@@ -611,9 +611,7 @@ async fn settle(mut progress: watch::Receiver<ReadProgress>, mut managed: watch:
     .await
     .is_err()
     {
-        tracing::warn!(
-            "device inventories were still being read when the private engine began serving"
-        );
+        tracing::warn!("device inventories were still being read when the engine began serving");
         return;
     }
 
@@ -626,7 +624,7 @@ async fn settle(mut progress: watch::Receiver<ReadProgress>, mut managed: watch:
     .await
     .is_err()
     {
-        tracing::warn!("device status was still being read when the private engine began serving");
+        tracing::warn!("device status was still being read when the engine began serving");
     }
 }
 
@@ -646,14 +644,29 @@ async fn quiet(
     }
 }
 
-fn announce(address: SocketAddr) -> Result<()> {
-    use std::io::Write;
+pub fn raise_descriptor_limit() {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{getrlimit, setrlimit, Resource};
 
-    let mut output = std::io::stdout().lock();
-    writeln!(output, "{address}").context("announce the private engine address")?;
-    output
-        .flush()
-        .context("announce the private engine address")
+        const PORTABLE_CEILING: u64 = 10_240;
+
+        let (soft, hard) = match getrlimit(Resource::RLIMIT_NOFILE) {
+            Ok(limits) => limits,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the open file limit");
+                return;
+            }
+        };
+
+        for target in [hard, hard.min(PORTABLE_CEILING)] {
+            if target <= soft || setrlimit(Resource::RLIMIT_NOFILE, target, hard).is_ok() {
+                return;
+            }
+        }
+
+        tracing::warn!(soft, hard, "could not raise the open file limit");
+    }
 }
 
 fn notify_ready() -> Result<()> {

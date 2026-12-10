@@ -112,6 +112,7 @@ class CoreLibraryBuildHook(BuildHookInterface):
             ]
             for binary in binaries:
                 command.extend(["-p", binary])
+            command.extend(["-p", "netaudio-engine"])
             if features:
                 command.extend(["--features", ",".join(f"netaudio-endpoint/{feature}" for feature in features)])
             subprocess.run(command, check=True)
@@ -133,12 +134,18 @@ class CoreLibraryBuildHook(BuildHookInterface):
             installed = Path(self.root) / "packages" / "netaudio" / "src" / "netaudio" / "bin" / name
             install_built_artifact(source, installed)
             build_data["force_include"][str(installed)] = f"netaudio/bin/{name}"
+        engine = self._release_dir(crate_dir) / self._library_name("engine")
+        if not engine.is_file():
+            raise RuntimeError(f"native engine library not found: {engine}")
+        installed_engine = Path(self.root) / "packages" / "netaudio" / "src" / "netaudio" / "bin" / engine.name
+        install_built_artifact(engine, installed_engine)
+        build_data["force_include"][str(installed_engine)] = f"netaudio/bin/{engine.name}"
         build_data["force_include"][str(write_build_information(self.root))] = "netaudio/_build_info.json"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{self._platform_tag()}"
 
     def _find_library(self, crate_dir):
-        library_path = self._release_dir(crate_dir) / self._library_name()
+        library_path = self._release_dir(crate_dir) / self._library_name("core")
         return library_path if library_path.exists() else None
 
     @staticmethod
@@ -156,12 +163,12 @@ class CoreLibraryBuildHook(BuildHookInterface):
         return Path(configured).resolve() if configured else Path(self.root) / "target"
 
     @staticmethod
-    def _library_name():
+    def _library_name(component):
         if sys.platform == "darwin":
-            return "libnetaudio_core.dylib"
+            return f"libnetaudio_{component}.dylib"
         if sys.platform == "win32":
-            return "netaudio_core.dll"
-        return "libnetaudio_core.so"
+            return f"netaudio_{component}.dll"
+        return f"libnetaudio_{component}.so"
 
     def _platform_tag(self):
         target = self._cargo_target()

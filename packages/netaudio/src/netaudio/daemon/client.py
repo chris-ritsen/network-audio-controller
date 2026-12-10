@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import ssl
 from collections.abc import AsyncIterator
-from typing import Any
-from urllib.parse import quote
+from typing import Any, NamedTuple
+from urllib.parse import quote, urlsplit
 
-from netaudio.common.app_config import DEFAULT_DAEMON_PORT
+from netaudio.common.app_config import DEFAULT_DAEMON_PORT, DEFAULT_TLS_PORT
+from netaudio.common.app_config import settings as app_settings
 from netaudio.daemon import engine
 
 logger = logging.getLogger("netaudio")
@@ -16,12 +19,16 @@ DAEMON_HOST = "127.0.0.1"
 EVENT_STREAM_CLOSE_TIMEOUT = 1.0
 EVENT_STREAM_EVENT_LIMIT = 32 * 1024 * 1024
 EVENT_STREAM_LINE_LIMIT = EVENT_STREAM_EVENT_LIMIT + 1024
+LOCAL_CONNECT_TIMEOUT = 1.0
+SERVER_CONNECT_TIMEOUT = 10.0
 
 
-def daemon_port() -> int:
-    from netaudio.common.app_config import settings as app_settings
-
-    return engine.port() or app_settings.daemon_port or DEFAULT_DAEMON_PORT
+class Endpoint(NamedTuple):
+    host: str
+    port: int
+    encrypted: bool
+    fingerprint: str | None
+    timeout: float
 
 
 async def get_diagnostics_from_daemon(device: str, *, reset: bool = False):
@@ -49,30 +56,115 @@ class DaemonRefusal(RuntimeError):
         super().__init__(str(detail) if detail else f"the NetAudio daemon answered with status {status}")
 
 
-async def _connect():
-    try:
-        return await asyncio.wait_for(asyncio.open_connection(DAEMON_HOST, daemon_port()), timeout=1.0)
-    except (OSError, asyncio.TimeoutError):
+def local_endpoint() -> Endpoint:
+    return Endpoint(DAEMON_HOST, app_settings.daemon_port, False, None, LOCAL_CONNECT_TIMEOUT)
+
+
+def server_endpoint() -> Endpoint | None:
+    address = app_settings.server
+    if not address:
         return None
+    parts = urlsplit(address if "://" in address else f"https://{address}")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise DaemonUnavailable(f"the server address {address} is not an http or https address")
+    encrypted = parts.scheme == "https"
+    fingerprint = app_settings.server_certificate
+    return Endpoint(
+        parts.hostname,
+        parts.port or (DEFAULT_TLS_PORT if encrypted else DEFAULT_DAEMON_PORT),
+        encrypted,
+        "".join(character for character in fingerprint.lower() if character in "0123456789abcdef")
+        if fingerprint
+        else None,
+        SERVER_CONNECT_TIMEOUT,
+    )
+
+
+def _trust(endpoint: Endpoint) -> ssl.SSLContext | None:
+    if not endpoint.encrypted:
+        return None
+    context = ssl.create_default_context()
+    if endpoint.fingerprint:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+async def _connect(endpoint: Endpoint, *, limit: int = 2**16):
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(endpoint.host, endpoint.port, ssl=_trust(endpoint), limit=limit),
+            timeout=endpoint.timeout,
+        )
+    except ssl.SSLCertVerificationError as exception:
+        raise DaemonUnavailable(
+            f"the certificate of the server at {endpoint.host}:{endpoint.port} is not trusted "
+            f"({exception.verify_message}); name its SHA-256 fingerprint with --server-certificate"
+        ) from None
+    except (OSError, asyncio.TimeoutError) as exception:
+        logger.debug(f"Connection to {endpoint.host}:{endpoint.port} failed: {exception}")
+        return None
+    if endpoint.fingerprint:
+        certificate = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        if hashlib.sha256(certificate).hexdigest() != endpoint.fingerprint:
+            writer.close()
+            raise DaemonUnavailable(
+                f"the server at {endpoint.host}:{endpoint.port} presented a certificate "
+                "that does not match --server-certificate"
+            )
+    return reader, writer
+
+
+async def _reach(*, own_engine: bool = True, limit: int = 2**16):
+    server = server_endpoint()
+    if server is not None:
+        connection = await _connect(server, limit=limit)
+        if connection is None:
+            raise DaemonUnavailable(f"the NetAudio server at {server.host}:{server.port} cannot be reached")
+        return server, connection
+    if own_engine and engine.running():
+        return None, None
+    local = local_endpoint()
+    connection = await _connect(local, limit=limit)
+    if connection is not None:
+        return local, connection
+    if not own_engine:
+        raise DaemonUnavailable()
+    try:
+        await asyncio.to_thread(engine.start)
+    except engine.EngineFailure as failure:
+        raise DaemonUnavailable(failure) from None
+    return None, None
+
+
+async def _engine_exchange(method: str, path: str, payload: bytes, timeout: float) -> tuple[int, Any]:
+    try:
+        exchange = engine.open_exchange(method, path, {"Content-Type": "application/json"}, payload)
+    except engine.EngineFailure as failure:
+        raise DaemonUnavailable(failure) from None
+    try:
+        status, _ = await asyncio.wait_for(exchange.head(), timeout=timeout)
+        data = await asyncio.wait_for(exchange.body(), timeout=timeout)
+        return status, json.loads(data) if data else None
+    except asyncio.TimeoutError:
+        raise DaemonSilent(method, path, f"no answer within {timeout:g} seconds") from None
+    except (engine.EngineFailure, ValueError) as exception:
+        raise DaemonSilent(method, path, exception) from None
+    finally:
+        exchange.cancel()
 
 
 async def _exchange(method: str, path: str, body, timeout: float, *, own_engine: bool = True) -> tuple[int, Any]:
-    connection = await _connect()
-    if connection is None and own_engine and engine.port() is None:
-        try:
-            await asyncio.to_thread(engine.start)
-        except engine.EngineFailure as failure:
-            raise DaemonUnavailable(failure) from None
-        connection = await _connect()
-    if connection is None:
-        raise DaemonUnavailable()
+    payload = json.dumps(body).encode() if body is not None else b""
+    endpoint, connection = await _reach(own_engine=own_engine)
+    if endpoint is None:
+        return await _engine_exchange(method, path, payload, timeout)
     reader, writer = connection
 
     try:
-        payload = json.dumps(body).encode() if body is not None else b""
         head = (
             f"{method} {path} HTTP/1.1\r\n"
-            f"Host: {DAEMON_HOST}\r\n"
+            f"Host: {endpoint.host}:{endpoint.port}\r\n"
             f"Content-Type: application/json\r\n"
             f"Content-Length: {len(payload)}\r\n"
             f"Connection: close\r\n"
@@ -229,30 +321,113 @@ async def _read_http_headers(reader: asyncio.StreamReader, timeout: float) -> di
             headers[normalized_name] = normalized_value
 
 
-async def stream_daemon_events(
-    *,
-    connect_timeout: float = 1.0,
-    handshake_timeout: float = 5.0,
-) -> AsyncIterator[dict]:
-    writer: asyncio.StreamWriter | None = None
+async def _connection_lines(reader: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    while True:
+        line = await reader.readline()
+        if not line:
+            return
+        yield line
+
+
+async def _engine_lines(exchange: engine.Exchange) -> AsyncIterator[bytes]:
+    pending = b""
+    async for chunk in exchange.chunks():
+        pending += chunk
+        *lines, pending = pending.split(b"\n")
+        if len(pending) > EVENT_STREAM_LINE_LIMIT:
+            raise ValueError("event stream line is too long")
+        for line in lines:
+            yield line
+
+
+async def _events(lines: AsyncIterator[bytes]) -> AsyncIterator[dict]:
+    data_lines: list[str] = []
+    data_size = 0
+    discard_event = False
+    async for line in lines:
+        line = line.rstrip(b"\n")
+        if line.endswith(b"\r"):
+            line = line[:-1]
+
+        if not line:
+            if data_lines and not discard_event:
+                try:
+                    event = json.loads("\n".join(data_lines))
+                except json.JSONDecodeError as exception:
+                    logger.debug(f"Ignoring malformed daemon SSE JSON: {exception}")
+                else:
+                    if isinstance(event, dict):
+                        yield event
+                    else:
+                        logger.debug("Ignoring non-object daemon SSE event")
+            data_lines.clear()
+            data_size = 0
+            discard_event = False
+            continue
+
+        if line.startswith(b":"):
+            continue
+
+        field, separator, value = line.partition(b":")
+        if separator and value.startswith(b" "):
+            value = value[1:]
+        if field != b"data":
+            continue
+        data_size += len(value)
+        if data_size > EVENT_STREAM_EVENT_LIMIT:
+            data_lines.clear()
+            discard_event = True
+            continue
+        try:
+            data_lines.append(value.decode("utf-8"))
+        except UnicodeDecodeError as exception:
+            logger.debug(f"Ignoring malformed daemon SSE UTF-8: {exception}")
+            discard_event = True
+
+
+def _event_stream_accepted(status: int, headers: dict[str, str]) -> bool:
+    content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if status == 200 and content_type == "text/event-stream":
+        return True
+    logger.debug("Daemon event stream rejected: HTTP %s, content-type %r", status, headers.get("content-type"))
+    return False
+
+
+async def _engine_events(handshake_timeout: float) -> AsyncIterator[dict]:
+    try:
+        exchange = engine.open_exchange("GET", "/events", {"Accept": "text/event-stream"}, b"")
+    except engine.EngineFailure as exception:
+        logger.debug(f"Daemon event stream failed: {exception}")
+        return
+    try:
+        status, headers = await asyncio.wait_for(exchange.head(), timeout=handshake_timeout)
+        if not _event_stream_accepted(status, headers):
+            return
+        async for event in _events(_engine_lines(exchange)):
+            yield event
+    except (asyncio.TimeoutError, engine.EngineFailure, ValueError) as exception:
+        logger.debug(f"Daemon event stream failed: {exception}")
+    finally:
+        exchange.cancel()
+
+
+async def stream_daemon_events(*, handshake_timeout: float = 5.0) -> AsyncIterator[dict]:
+    try:
+        endpoint, connection = await _reach(limit=EVENT_STREAM_LINE_LIMIT)
+    except DaemonUnavailable as exception:
+        logger.debug(f"Daemon event connection failed: {exception}")
+        return
+    if endpoint is None:
+        async for event in _engine_events(handshake_timeout):
+            yield event
+        return
+
+    reader, writer = connection
     aborted = False
     try:
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    DAEMON_HOST,
-                    daemon_port(),
-                    limit=EVENT_STREAM_LINE_LIMIT,
-                ),
-                timeout=connect_timeout,
-            )
-        except (ConnectionRefusedError, OSError, asyncio.TimeoutError) as exception:
-            logger.debug(f"Daemon event connection failed: {exception}")
-            return
-
         request = (
             "GET /events HTTP/1.1\r\n"
-            f"Host: {DAEMON_HOST}\r\n"
+            f"Host: {endpoint.host}:{endpoint.port}\r\n"
             "Accept: text/event-stream\r\n"
             "Cache-Control: no-cache\r\n"
             "Connection: keep-alive\r\n"
@@ -264,60 +439,11 @@ async def stream_daemon_events(
         status_line = await asyncio.wait_for(reader.readline(), timeout=handshake_timeout)
         status = _parse_http_status_line(status_line)
         headers = await _read_http_headers(reader, handshake_timeout)
-        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if status != 200 or content_type != "text/event-stream":
-            logger.debug(
-                "Daemon event stream rejected: HTTP %s, content-type %r",
-                status,
-                headers.get("content-type"),
-            )
+        if not _event_stream_accepted(status, headers):
             return
 
-        data_lines: list[str] = []
-        data_size = 0
-        discard_event = False
-        while True:
-            line = await reader.readline()
-            if not line:
-                return
-            line = line.rstrip(b"\n")
-            if line.endswith(b"\r"):
-                line = line[:-1]
-
-            if not line:
-                if data_lines and not discard_event:
-                    try:
-                        event = json.loads("\n".join(data_lines))
-                    except json.JSONDecodeError as exception:
-                        logger.debug(f"Ignoring malformed daemon SSE JSON: {exception}")
-                    else:
-                        if isinstance(event, dict):
-                            yield event
-                        else:
-                            logger.debug("Ignoring non-object daemon SSE event")
-                data_lines.clear()
-                data_size = 0
-                discard_event = False
-                continue
-
-            if line.startswith(b":"):
-                continue
-
-            field, separator, value = line.partition(b":")
-            if separator and value.startswith(b" "):
-                value = value[1:]
-            if field != b"data":
-                continue
-            data_size += len(value)
-            if data_size > EVENT_STREAM_EVENT_LIMIT:
-                data_lines.clear()
-                discard_event = True
-                continue
-            try:
-                data_lines.append(value.decode("utf-8"))
-            except UnicodeDecodeError as exception:
-                logger.debug(f"Ignoring malformed daemon SSE UTF-8: {exception}")
-                discard_event = True
+        async for event in _events(_connection_lines(reader)):
+            yield event
     except (asyncio.CancelledError, GeneratorExit):
         aborted = True
         raise
@@ -332,10 +458,9 @@ async def stream_daemon_events(
     ) as exception:
         logger.debug(f"Daemon event stream failed: {exception}")
     finally:
-        if writer is not None:
-            writer.close()
-            if not aborted:
-                try:
-                    await asyncio.wait_for(writer.wait_closed(), timeout=EVENT_STREAM_CLOSE_TIMEOUT)
-                except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError) as exception:
-                    logger.debug(f"Daemon event connection close error: {exception}")
+        writer.close()
+        if not aborted:
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=EVENT_STREAM_CLOSE_TIMEOUT)
+            except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError) as exception:
+                logger.debug(f"Daemon event connection close error: {exception}")

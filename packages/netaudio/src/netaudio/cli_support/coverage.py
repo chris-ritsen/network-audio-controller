@@ -73,7 +73,7 @@ def warn(devices: dict[str, Device]) -> None:
         )
     for label, reason in unread:
         typer.echo(f"Warning: {label} could not be read: {reason}.", err=True)
-    if (reading or unread) and engine.port() is not None:
+    if (reading or unread) and engine.running():
         typer.echo(
             "No daemon is running, so this command searched the network itself. "
             'Run "netaudio daemon start" to keep one running.',

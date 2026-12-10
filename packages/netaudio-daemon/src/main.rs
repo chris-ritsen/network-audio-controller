@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use netaudio_daemon::configuration::Configuration;
+use netaudio_daemon::configuration::{Backend, Configuration};
 use netaudio_daemon::runtime::{self, RuntimeOptions};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -25,8 +25,20 @@ struct Arguments {
     capture: bool,
     #[arg(long)]
     dissect: bool,
-    #[arg(long)]
-    private: bool,
+    #[arg(
+        long,
+        env = "NETAUDIO_BACKEND",
+        help = "Serve only the web app, and send its requests to the NetAudio server at this address"
+    )]
+    backend: Option<String>,
+    #[arg(
+        long,
+        env = "NETAUDIO_BACKEND_CERTIFICATE",
+        help = "SHA-256 fingerprint of the backend server certificate to accept"
+    )]
+    backend_certificate: Option<String>,
+    #[arg(long, help = "Serve the API without the web app")]
+    no_web: bool,
     #[arg(long, help = "Print the HTTP API description as JSON, then exit")]
     describe_api: bool,
     #[arg(
@@ -53,8 +65,7 @@ fn main() -> Result<()> {
     }
 
     initialize_logging()?;
-    #[cfg(unix)]
-    raise_descriptor_limit();
+    runtime::raise_descriptor_limit();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         let available = std::thread::available_parallelism()
@@ -68,58 +79,59 @@ fn main() -> Result<()> {
         .block_on(run(arguments))
 }
 
-#[cfg(unix)]
-fn raise_descriptor_limit() {
-    use nix::sys::resource::{getrlimit, setrlimit, Resource};
-
-    const PORTABLE_CEILING: u64 = 10_240;
-
-    let (soft, hard) = match getrlimit(Resource::RLIMIT_NOFILE) {
-        Ok(limits) => limits,
-        Err(error) => {
-            tracing::warn!(%error, "could not read the open file limit");
-            return;
-        }
-    };
-
-    for target in [hard, hard.min(PORTABLE_CEILING)] {
-        if target <= soft || setrlimit(Resource::RLIMIT_NOFILE, target, hard).is_ok() {
-            return;
-        }
-    }
-
-    tracing::warn!(soft, hard, "could not raise the open file limit");
-}
-
 async fn run(arguments: Arguments) -> Result<()> {
     let configuration =
         Configuration::load(arguments.config.as_deref(), arguments.profile.as_deref())?;
     let cancellation = CancellationToken::new();
 
-    if arguments.private {
-        let cancellation = cancellation.clone();
-        std::thread::spawn(move || {
-            if let Err(error) = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()) {
-                tracing::debug!(%error, "owner pipe closed with an error");
-            }
-
-            cancellation.cancel();
-        });
-    }
-
-    let daemon = runtime::run(
-        configuration,
-        RuntimeOptions {
-            capture: arguments.capture,
-            dissect: arguments.dissect,
-            embedded: None,
-            interface: arguments.interface,
-            port: arguments.port,
-            private: arguments.private,
-        },
-        cancellation.clone(),
-    );
-    tokio::pin!(daemon);
+    let backend = match (arguments.backend, configuration.backend()?) {
+        (Some(address), configured) => Some(Backend {
+            address,
+            certificate: arguments
+                .backend_certificate
+                .or_else(|| configured.and_then(|configured| configured.certificate)),
+        }),
+        (None, Some(configured)) => Some(Backend {
+            certificate: arguments.backend_certificate.or(configured.certificate),
+            ..configured
+        }),
+        (None, None) => {
+            anyhow::ensure!(
+                arguments.backend_certificate.is_none(),
+                "--backend-certificate needs --backend"
+            );
+            None
+        }
+    };
+    let mut daemon: std::pin::Pin<Box<dyn Future<Output = Result<()>>>> = match backend {
+        Some(backend) => {
+            anyhow::ensure!(
+                !arguments.no_web,
+                "--no-web cannot be combined with a backend address"
+            );
+            Box::pin(netaudio_daemon::frontend::run(
+                configuration,
+                backend,
+                arguments.port,
+                cancellation.clone(),
+            ))
+        }
+        None => {
+            let web = !arguments.no_web && configuration.web()?;
+            Box::pin(runtime::run(
+                configuration,
+                RuntimeOptions {
+                    capture: arguments.capture,
+                    dissect: arguments.dissect,
+                    embedded: None,
+                    interface: arguments.interface,
+                    port: arguments.port,
+                    web,
+                },
+                cancellation.clone(),
+            ))
+        }
+    };
 
     tokio::select! {
         result = &mut daemon => result,
