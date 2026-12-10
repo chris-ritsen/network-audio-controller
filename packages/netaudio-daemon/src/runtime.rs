@@ -65,7 +65,11 @@ pub async fn run(
     };
     let mcp_enabled = !options.private && configuration.mcp_enabled()?;
     let preferences = Arc::new(Preferences::open(configuration.preferences_path()?)?);
-    let selection = Selection::open(Arc::clone(&preferences), options.interface.as_deref())?;
+    let interface = match options.interface.clone() {
+        Some(interface) => Some(interface),
+        None => configuration.interface()?,
+    };
+    let selection = Selection::open(Arc::clone(&preferences), interface.as_deref())?;
     let network = NetworkMonitor::new(Arc::clone(&selection))?;
     let every = selection.every();
     let snapshots = selection.dante();

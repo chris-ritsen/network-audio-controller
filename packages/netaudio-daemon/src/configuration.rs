@@ -69,6 +69,20 @@ impl Configuration {
             .context("configuration path has no parent directory")
     }
 
+    pub fn interface(&self) -> Result<Option<String>> {
+        let Some(value) = self
+            .profile
+            .get("interface")
+            .or_else(|| self.document.get("interface"))
+        else {
+            return Ok(None);
+        };
+        let interface = value.as_str().context(
+            "interface must be network interface names or IPv4 addresses, separated by commas",
+        )?;
+        Ok(Some(interface.to_owned()))
+    }
+
     pub fn preferences_path(&self) -> Result<PathBuf> {
         Ok(self.directory()?.join(PREFERENCES_FILE))
     }

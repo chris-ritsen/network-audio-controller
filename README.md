@@ -321,6 +321,10 @@ stays reachable on every network whichever interfaces carry Dante. An
 interface that is not connected yet can be chosen by name; NetAudio starts
 using it when it appears.
 
+To fix the choice instead, start the daemon with `--interface` or
+`NETAUDIO_INTERFACE`, or set `interface = "eth1"` in the configuration
+file and restart the daemon.
+
 The daemon serves HTTPS on port 4781 with a self-signed certificate that it
 creates and renews automatically. Plain HTTP on port 4780 stays available on
 loopback for the local CLI and browser. `netaudio daemon web` lists the
