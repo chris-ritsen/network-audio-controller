@@ -208,11 +208,13 @@ impl DeviceRegistry {
                 field_observed_at: BTreeMap::new(),
                 generation: 1,
                 identity_generation: 1,
+                versions_generation: None,
                 record,
             }),
             transport: AsyncMutex::new(None),
             refresh: AsyncMutex::new(()),
             inventory_changes: tokio::sync::watch::channel(()).0,
+            commands_waiting: tokio::sync::watch::channel(0).0,
         });
         {
             let mut devices = self

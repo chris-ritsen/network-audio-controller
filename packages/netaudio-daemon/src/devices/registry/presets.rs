@@ -109,7 +109,7 @@ impl DeviceRegistry {
                 .context("device operation queue is full")?;
             let mut guards = Vec::new();
             for target in selected.values() {
-                guards.push(target.device.refresh.lock().await);
+                guards.push(target.device.command_turn().await);
             }
             for target in selected.values() {
                 target.verify()?;

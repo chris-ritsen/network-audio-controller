@@ -183,7 +183,7 @@ impl DeviceRegistry {
         operation: ControlOperation,
         precondition: Option<Value>,
     ) -> Result<ControlCompletion, ControlError> {
-        let _serial = device.refresh.lock().await;
+        let _serial = device.command_turn().await;
         if device
             .state
             .lock()

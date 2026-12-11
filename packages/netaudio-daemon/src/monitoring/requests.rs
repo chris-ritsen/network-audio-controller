@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
 
 const OBSERVATION_DEADLINE: Duration = Duration::from_secs(3);
+const RETRANSMISSION_INTERVAL: Duration = Duration::from_millis(250);
 const MAXIMUM_PENDING_OBSERVATIONS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +141,7 @@ struct ObservationGuard {
 pub struct StatusObservation {
     receiver: watch::Receiver<Option<Map<String, Value>>>,
     kind: StatusKind,
+    last_observed: Option<Map<String, Value>>,
     _guard: ObservationGuard,
 }
 
@@ -149,9 +151,17 @@ impl StatusObservation {
         duration: Duration,
         matches: impl Fn(&Map<String, Value>) -> bool + Send,
     ) -> Result<Map<String, Value>> {
-        let deadline = Instant::now() + duration;
-        let mut last_observed = None;
+        match self.wait_until(Instant::now() + duration, &matches).await? {
+            Some(observed) => Ok(observed),
+            None => self.unmatched(),
+        }
+    }
 
+    async fn wait_until(
+        &mut self,
+        deadline: Instant,
+        matches: &(impl Fn(&Map<String, Value>) -> bool + Send),
+    ) -> Result<Option<Map<String, Value>>> {
         loop {
             ensure!(
                 self._guard.is_current()?,
@@ -159,20 +169,22 @@ impl StatusObservation {
             );
             if let Some(observed) = self.receiver.borrow_and_update().clone() {
                 if matches(&observed) {
-                    return Ok(observed);
+                    return Ok(Some(observed));
                 }
 
-                last_observed = Some(observed);
+                self.last_observed = Some(observed);
             }
 
             match timeout_at(deadline, self.receiver.changed()).await {
                 Ok(changed) => changed.context("status observation canceled")?,
-                Err(_) => {
-                    return last_observed
-                        .with_context(|| format!("{} observation timed out", self.kind.as_str()));
-                }
+                Err(_) => return Ok(None),
             }
         }
+    }
+
+    fn unmatched(self) -> Result<Map<String, Value>> {
+        self.last_observed
+            .with_context(|| format!("{} observation timed out", self.kind.as_str()))
     }
 }
 
@@ -257,11 +269,23 @@ impl StatusRequests {
         duration: Duration,
         matches: impl Fn(&Map<String, Value>) -> bool + Send,
     ) -> Result<Map<String, Value>> {
-        let observation = self.subscribe(device, query.kind)?;
-        transport
-            .execute(&query.command, CommandIntent::Read)
-            .await?;
-        observation.wait(duration, matches).await
+        let mut observation = self.subscribe(device, query.kind)?;
+        let deadline = Instant::now() + duration;
+
+        loop {
+            transport
+                .execute(&query.command, CommandIntent::Read)
+                .await?;
+            let retransmission = (Instant::now() + RETRANSMISSION_INTERVAL).min(deadline);
+
+            if let Some(observed) = observation.wait_until(retransmission, &matches).await? {
+                return Ok(observed);
+            }
+
+            if retransmission >= deadline {
+                return observation.unmatched();
+            }
+        }
     }
 
     pub fn subscribe(&self, device: &str, kind: StatusKind) -> Result<StatusObservation> {
@@ -297,6 +321,7 @@ impl StatusRequests {
         Ok(StatusObservation {
             receiver,
             kind,
+            last_observed: None,
             _guard: guard,
         })
     }

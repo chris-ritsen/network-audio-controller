@@ -1,5 +1,5 @@
 use super::Inspection;
-use super::{Device, DeviceRegistry, RefreshData, RefreshReport, READ_ATTEMPTS, READ_RETRY_DELAY};
+use super::{Device, DeviceRegistry, RefreshData, RefreshReport};
 use crate::devices::inventory;
 use crate::devices::operations::ControlOperation;
 use crate::devices::record::InventoryState;
@@ -87,6 +87,20 @@ impl DeviceRegistry {
         device: Arc<Device>,
         expected_generation: Option<u64>,
     ) -> Result<RefreshReport> {
+        loop {
+            let report = self.read_entry(&device, expected_generation).await?;
+
+            if expected_generation.is_some() || !report.preempted {
+                return Ok(report);
+            }
+        }
+    }
+
+    async fn read_entry(
+        &self,
+        device: &Arc<Device>,
+        expected_generation: Option<u64>,
+    ) -> Result<RefreshReport> {
         let _serial = tokio::select! {
             _ = self.cancellation.cancelled() => bail!("device registry is stopping"),
             guard = device.refresh.lock() => guard,
@@ -136,16 +150,24 @@ impl DeviceRegistry {
             .as_mut()
             .context("device transport was not created")?;
 
+        let mut commands_waiting = device.commands_waiting.subscribe();
         let data = tokio::select! {
             _ = self.cancellation.cancelled() => bail!("device registry is stopping"),
+            _ = commands_waiting.wait_for(|count| *count > 0) => {
+                return Ok(RefreshReport {
+                    preempted: true,
+                    ..RefreshReport::default()
+                });
+            }
             data = read_inventory(transport, protocol_identifier) => data?,
         };
-        let mut report = self.accept_inventory(&device, generation, started, data)?;
+        let mut report = self.accept_inventory(device, generation, started, data)?;
 
         if !report.superseded {
             tokio::select! {
                 _ = self.cancellation.cancelled() => bail!("device registry is stopping"),
-                result = self.acquire_status(&device, transport, generation, &mut report) => result?,
+                _ = commands_waiting.wait_for(|count| *count > 0) => report.preempted = true,
+                result = self.acquire_status(device, transport, generation, &mut report) => result?,
             }
         }
 
@@ -159,7 +181,7 @@ impl DeviceRegistry {
         generation: u64,
         report: &mut RefreshReport,
     ) -> Result<()> {
-        let (key, identity) = {
+        let (key, identity, identity_generation, versions_known) = {
             let state = device
                 .state
                 .lock()
@@ -177,6 +199,8 @@ impl DeviceRegistry {
                     .get("mac_address")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                state.identity_generation,
+                state.versions_generation == Some(state.identity_generation),
             )
         };
         let registration = match requests::register(transport, identity.as_deref()).await {
@@ -211,8 +235,6 @@ impl DeviceRegistry {
         }
 
         let mut pending = vec![
-            StatusQuery::Manufacturer,
-            StatusQuery::Platform,
             StatusQuery::Interface,
             StatusQuery::Clock,
             StatusQuery::SampleRate,
@@ -222,64 +244,62 @@ impl DeviceRegistry {
             StatusQuery::Aes67,
             StatusQuery::Lock,
         ];
+
+        if !versions_known {
+            pending.insert(0, StatusQuery::Platform);
+            pending.push(StatusQuery::Manufacturer);
+        }
+
         let mut unavailable = BTreeMap::new();
 
-        for attempt in 0..READ_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(READ_RETRY_DELAY * attempt).await;
-            }
+        for query in pending {
+            {
+                let state = device
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("device lock poisoned"))?;
 
-            let mut unanswered = Vec::new();
-            unavailable.clear();
-
-            for query in pending {
-                {
-                    let state = device
-                        .state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("device lock poisoned"))?;
-
-                    if state.generation != generation {
-                        report.superseded = true;
-                        return Ok(());
-                    }
-
-                    if let Some(capability) = query.required_capability() {
-                        match state
-                            .record
-                            .properties
-                            .get(capability)
-                            .and_then(Value::as_bool)
-                        {
-                            Some(true) => {}
-                            Some(false) => continue,
-                            None => {
-                                unanswered.push(query);
-                                continue;
-                            }
-                        }
-                    }
+                if state.generation != generation {
+                    report.superseded = true;
+                    return Ok(());
                 }
 
-                match self
-                    .status_requests
-                    .query(transport, &key, identity.as_deref(), query)
-                    .await
+                if let Some(capability) = query.required_capability()
+                    && state
+                        .record
+                        .properties
+                        .get(capability)
+                        .and_then(Value::as_bool)
+                        != Some(true)
                 {
-                    Ok(_) => report.observed.push(query.kind().as_str()),
-                    Err(error) => {
-                        tracing::debug!(device = key, status = query.kind().as_str(), attempt, %error, "initial status unavailable");
-                        unavailable.insert(query.kind().as_str(), error.to_string());
-                        unanswered.push(query);
-                    }
+                    continue;
                 }
             }
 
-            if unavailable.is_empty() {
-                break;
+            match self
+                .status_requests
+                .query(transport, &key, identity.as_deref(), query)
+                .await
+            {
+                Ok(_) => report.observed.push(query.kind().as_str()),
+                Err(error) => {
+                    unavailable.insert(query.kind().as_str(), error.to_string());
+                }
             }
+        }
 
-            pending = unanswered;
+        if !["make_model", "dante_model"]
+            .iter()
+            .any(|status| unavailable.contains_key(status))
+        {
+            let mut state = device
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("device lock poisoned"))?;
+
+            if state.identity_generation == identity_generation {
+                state.versions_generation = Some(identity_generation);
+            }
         }
 
         if !unavailable.is_empty() {

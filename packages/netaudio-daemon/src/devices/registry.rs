@@ -72,6 +72,7 @@ struct DeviceState {
     generation: u64,
     identity_generation: u64,
     record: DeviceRecord,
+    versions_generation: Option<u64>,
 }
 
 struct Device {
@@ -79,6 +80,23 @@ struct Device {
     transport: AsyncMutex<Option<DeviceTransport>>,
     refresh: AsyncMutex<()>,
     inventory_changes: tokio::sync::watch::Sender<()>,
+    commands_waiting: tokio::sync::watch::Sender<usize>,
+}
+
+struct WaitingCommand<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for WaitingCommand<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+impl Device {
+    async fn command_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.commands_waiting.send_modify(|count| *count += 1);
+        let _waiting = WaitingCommand(&self.commands_waiting);
+        self.refresh.lock().await
+    }
 }
 
 struct ClockLease {
@@ -102,6 +120,8 @@ pub struct RefreshReport {
     pub errors: BTreeMap<&'static str, String>,
     pub observed: Vec<&'static str>,
     pub superseded: bool,
+    #[serde(skip)]
+    pub preempted: bool,
     #[serde(skip)]
     pub unanswered: bool,
 }
@@ -293,6 +313,10 @@ impl DeviceRegistry {
         attempts: &mut BTreeMap<String, u32>,
     ) -> Result<Option<Duration>> {
         let (unanswered, failure) = match &outcome {
+            Ok(report) if report.preempted => {
+                self.reschedule(key.to_owned(), Arc::clone(device))?;
+                return Ok(None);
+            }
             Ok(report) if report.superseded => {
                 let reading = device
                     .state
@@ -545,11 +569,13 @@ impl DeviceRegistry {
                         field_observed_at: BTreeMap::new(),
                         generation: 1,
                         identity_generation: 1,
+                        versions_generation: None,
                         record,
                     }),
                     transport: AsyncMutex::new(None),
                     refresh: AsyncMutex::new(()),
                     inventory_changes: tokio::sync::watch::channel(()).0,
+                    commands_waiting: tokio::sync::watch::channel(0).0,
                 });
                 devices.insert(key.clone(), Arc::clone(&device));
                 (device, true)

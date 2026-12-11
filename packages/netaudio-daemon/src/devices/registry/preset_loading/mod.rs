@@ -183,7 +183,7 @@ impl DeviceRegistry {
             let mut serial = Vec::new();
             for target in &selected {
                 if let Provider::Direct { device, .. } = &target.provider {
-                    serial.push(device.refresh.lock().await);
+                    serial.push(device.command_turn().await);
                 }
             }
             let prepared = self.prepare_preset(&selected).await?;
@@ -233,7 +233,7 @@ impl DeviceRegistry {
                 let mut guards = Vec::new();
                 for target in &selected {
                     if let Provider::Direct { device, .. } = &target.provider {
-                        guards.push(device.refresh.lock().await);
+                        guards.push(device.command_turn().await);
                     }
                 }
                 let prepared = registry

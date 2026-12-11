@@ -11,8 +11,13 @@ use tokio::time::{timeout_at, Instant};
 const MAXIMUM_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const RESPONSE_MESSAGE_IDENTIFIER_OFFSET: usize = 4;
 const MESSAGE_IDENTIFIER_BYTES: usize = 2;
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-const DEFAULT_READ_ATTEMPTS: u32 = 3;
+const WRITE_DEADLINE: Duration = Duration::from_secs(1);
+const READ_DEADLINES: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1250),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct DeviceAddress {
@@ -105,8 +110,6 @@ pub struct DeviceTransport {
     address: DeviceAddress,
     host_mac: Option<[u8; 6]>,
     next_identifier: u16,
-    request_timeout: Duration,
-    read_attempts: u32,
     receive_buffer: Vec<u8>,
     local: SocketAddr,
     observer: Option<crate::capture::Observer>,
@@ -140,8 +143,6 @@ impl DeviceTransport {
             address,
             host_mac: Some(netaudio_core::netif::command_host_mac(local_address)),
             next_identifier: 0,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            read_attempts: DEFAULT_READ_ATTEMPTS,
             receive_buffer: vec![0; MAXIMUM_DATAGRAM_BYTES],
             local,
             observer: None,
@@ -308,15 +309,15 @@ impl DeviceTransport {
         intent: CommandIntent,
         expected_operation: Option<u16>,
     ) -> Result<Vec<u8>, TransportError> {
-        let attempts = match intent {
-            CommandIntent::Read => self.read_attempts,
-            CommandIntent::Write => 1,
+        let deadlines: &[Duration] = match intent {
+            CommandIntent::Read => &READ_DEADLINES,
+            CommandIntent::Write => &[WRITE_DEADLINE],
         };
 
-        for _ in 0..attempts {
+        for duration in deadlines {
             self.socket.send_to(packet, destination).await?;
             self.observe(packet, self.local, destination, "request");
-            let deadline = Instant::now() + self.request_timeout;
+            let deadline = Instant::now() + *duration;
 
             loop {
                 let received =
