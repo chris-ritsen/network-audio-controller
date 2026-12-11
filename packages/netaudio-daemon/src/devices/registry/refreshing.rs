@@ -6,12 +6,15 @@ use crate::devices::record::InventoryState;
 use crate::devices::transport::DeviceTransport;
 use crate::monitoring::requests::{self, StatusQuery};
 use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
 use netaudio_core::protocol::SERVICE_CMC;
 use netaudio_core::responses::NetaudioNotification;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::time::Instant;
+
+const MAXIMUM_STATUS_QUESTIONS_IN_FLIGHT: usize = 4;
 
 impl DeviceRegistry {
     pub async fn refresh(self: &Arc<Self>, reference: &str) -> Result<RefreshReport> {
@@ -234,6 +237,7 @@ impl DeviceRegistry {
             self.publish(&state.record)?;
         }
 
+        let mut unavailable = BTreeMap::new();
         let mut pending = vec![
             StatusQuery::Interface,
             StatusQuery::Clock,
@@ -246,41 +250,62 @@ impl DeviceRegistry {
         ];
 
         if !versions_known {
-            pending.insert(0, StatusQuery::Platform);
+            match self
+                .status_requests
+                .query(transport, &key, identity.as_deref(), StatusQuery::Platform)
+                .await
+            {
+                Ok(_) => report.observed.push(StatusQuery::Platform.kind().as_str()),
+                Err(error) => {
+                    unavailable.insert(StatusQuery::Platform.kind().as_str(), error.to_string());
+                }
+            }
+
             pending.push(StatusQuery::Manufacturer);
         }
 
-        let mut unavailable = BTreeMap::new();
+        {
+            let state = device
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("device lock poisoned"))?;
 
-        for query in pending {
-            {
-                let state = device
-                    .state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("device lock poisoned"))?;
+            if state.generation != generation {
+                report.superseded = true;
+                return Ok(());
+            }
 
-                if state.generation != generation {
-                    report.superseded = true;
-                    return Ok(());
-                }
-
-                if let Some(capability) = query.required_capability()
-                    && state
+            pending.retain(|query| {
+                query.required_capability().is_none_or(|capability| {
+                    state
                         .record
                         .properties
                         .get(capability)
                         .and_then(Value::as_bool)
-                        != Some(true)
-                {
-                    continue;
-                }
-            }
+                        == Some(true)
+                })
+            });
+        }
 
-            match self
-                .status_requests
-                .query(transport, &key, identity.as_deref(), query)
-                .await
-            {
+        let transport = &*transport;
+        let answers: Vec<_> = futures_util::stream::iter(pending)
+            .map(|query| {
+                let key = key.as_str();
+                let identity = identity.as_deref();
+                async move {
+                    let answer = self
+                        .status_requests
+                        .query(transport, key, identity, query)
+                        .await;
+                    (query, answer)
+                }
+            })
+            .buffer_unordered(MAXIMUM_STATUS_QUESTIONS_IN_FLIGHT)
+            .collect()
+            .await;
+
+        for (query, answer) in answers {
+            match answer {
                 Ok(_) => report.observed.push(query.kind().as_str()),
                 Err(error) => {
                     unavailable.insert(query.kind().as_str(), error.to_string());
@@ -434,14 +459,16 @@ pub(super) fn inventory_changed(identifier: u16) -> bool {
 }
 
 pub(super) async fn read_inventory(
-    transport: &mut DeviceTransport,
+    transport: &DeviceTransport,
     protocol_identifier: u16,
 ) -> Result<RefreshData> {
-    let name = inventory::device_name(transport).await?;
-    let counts = inventory::channel_count(transport).await?;
+    let (name, counts) = tokio::join!(
+        inventory::device_name(transport),
+        inventory::channel_count(transport),
+    );
     let mut data = RefreshData {
-        name,
-        counts,
+        name: name?,
+        counts: counts?,
         channels: None,
         modern_receivers: None,
         modern_transmitters: None,
@@ -456,39 +483,91 @@ pub(super) async fn read_inventory(
             ..RefreshReport::default()
         },
     };
+    let modern = netaudio_core::protocol::is_modern_arc_protocol(protocol_identifier);
+    let capabilities = netaudio_core::parser::flow_authoring_capabilities(
+        data.counts.transmit_flow_authoring_capability_word,
+    );
+    let (kind, family) = match capabilities.receiver_flow_query_family {
+        "fixed" => ("fixed_rx_flows", "legacy"),
+        "segmented" => ("segmented_rx_flows", "modern"),
+        family => bail!("unsupported receive-flow inventory family {family}"),
+    };
+    data.receiver_flow_family = Some(family);
+    let mut partial_receiver_flows = None;
+    let (receivers, transmitters, channels, settings, properties, receiver_flows) = tokio::join!(
+        async {
+            match modern {
+                true => Some(
+                    inventory::paged_inventory(
+                        transport,
+                        "rx_channels",
+                        protocol_identifier,
+                        |_| {},
+                    )
+                    .await,
+                ),
+                false => None,
+            }
+        },
+        async {
+            match modern {
+                true => Some(
+                    inventory::paged_inventory(
+                        transport,
+                        "tx_channels",
+                        protocol_identifier,
+                        |_| {},
+                    )
+                    .await,
+                ),
+                false => None,
+            }
+        },
+        async {
+            match modern {
+                true => None,
+                false => Some(inventory::legacy_channels(transport, &data.counts).await),
+            }
+        },
+        inventory::settings(transport),
+        inventory::properties(transport),
+        inventory::paged_inventory(transport, kind, protocol_identifier, |partial| {
+            partial_receiver_flows = Some(Value::Object(partial.clone()));
+        }),
+    );
 
-    if netaudio_core::protocol::is_modern_arc_protocol(protocol_identifier) {
-        for (kind, receiver) in [("rx_channels", true), ("tx_channels", false)] {
-            match inventory::paged_inventory(transport, kind, protocol_identifier, |_| {}).await {
-                Ok(inventory) => {
-                    data.report.observed.push(kind);
+    for (kind, result) in [("rx_channels", receivers), ("tx_channels", transmitters)] {
+        match result {
+            Some(Ok(inventory)) => {
+                data.report.observed.push(kind);
 
-                    if receiver {
-                        data.modern_receivers = Some(inventory);
-                    } else {
-                        data.modern_transmitters = Some(inventory);
-                    }
-                }
-                Err(error) => {
-                    data.report.unanswered |= error.unanswered();
-                    data.report.errors.insert(kind, error.to_string());
+                if kind == "rx_channels" {
+                    data.modern_receivers = Some(inventory);
+                } else {
+                    data.modern_transmitters = Some(inventory);
                 }
             }
-        }
-    } else {
-        match inventory::legacy_channels(transport, &data.counts).await {
-            Ok(channels) => {
-                data.channels = Some(channels);
-                data.report.observed.push("channels");
-            }
-            Err(error) => {
+            Some(Err(error)) => {
                 data.report.unanswered |= error.unanswered();
-                data.report.errors.insert("channels", error.to_string());
+                data.report.errors.insert(kind, error.to_string());
             }
+            None => {}
         }
     }
 
-    match inventory::settings(transport).await {
+    match channels {
+        Some(Ok(channels)) => {
+            data.channels = Some(channels);
+            data.report.observed.push("channels");
+        }
+        Some(Err(error)) => {
+            data.report.unanswered |= error.unanswered();
+            data.report.errors.insert("channels", error.to_string());
+        }
+        None => {}
+    }
+
+    match settings {
         Ok(settings) => {
             data.settings = Some(settings);
             data.report.observed.push("settings");
@@ -499,7 +578,7 @@ pub(super) async fn read_inventory(
         }
     }
 
-    match inventory::properties(transport).await {
+    match properties {
         Ok(properties) => {
             data.properties = Some(properties);
             data.report.observed.push("properties");
@@ -510,28 +589,14 @@ pub(super) async fn read_inventory(
         }
     }
 
-    let capabilities = netaudio_core::parser::flow_authoring_capabilities(
-        data.counts.transmit_flow_authoring_capability_word,
-    );
-    let (kind, family) = match capabilities.receiver_flow_query_family {
-        "fixed" => ("fixed_rx_flows", "legacy"),
-        "segmented" => ("segmented_rx_flows", "modern"),
-        family => bail!("unsupported receive-flow inventory family {family}"),
-    };
-    data.receiver_flow_family = Some(family);
-
-    match inventory::paged_inventory(transport, kind, protocol_identifier, |partial| {
-        data.partial_receiver_flows = Some(Value::Object(partial.clone()));
-    })
-    .await
-    {
+    match receiver_flows {
         Ok(inventory) => {
             data.receiver_flows = Some(inventory);
-            data.partial_receiver_flows = None;
             data.report.observed.push("receiver_flows");
         }
         Err(error) => {
             data.report.unanswered |= error.unanswered();
+            data.partial_receiver_flows = partial_receiver_flows;
             data.receiver_flow_error = Some(error.to_string());
         }
     }

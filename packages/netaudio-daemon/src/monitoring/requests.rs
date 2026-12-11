@@ -222,7 +222,7 @@ impl StatusRequests {
 
     pub async fn query(
         &self,
-        transport: &mut DeviceTransport,
+        transport: &DeviceTransport,
         device: &str,
         identity: Option<&str>,
         query: StatusQuery,
@@ -233,7 +233,7 @@ impl StatusRequests {
 
     pub async fn query_until(
         &self,
-        transport: &mut DeviceTransport,
+        transport: &DeviceTransport,
         device: &str,
         identity: Option<&str>,
         query: StatusQuery,
@@ -251,7 +251,7 @@ impl StatusRequests {
 
     pub async fn query_with_deadline(
         &self,
-        transport: &mut DeviceTransport,
+        transport: &DeviceTransport,
         device: &str,
         query: StatusQuery,
         duration: Duration,
@@ -263,7 +263,7 @@ impl StatusRequests {
 
     async fn observe_command(
         &self,
-        transport: &mut DeviceTransport,
+        transport: &DeviceTransport,
         device: &str,
         query: PreparedQuery,
         duration: Duration,

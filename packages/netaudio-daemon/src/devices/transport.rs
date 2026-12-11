@@ -2,15 +2,20 @@ use netaudio_core::protocol::{next_message_id, response_envelope, NetaudioError,
 use netaudio_core::spec::{build_routed_command, IoMode, Target};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
 const MAXIMUM_DATAGRAM_BYTES: usize = u16::MAX as usize;
 const RESPONSE_MESSAGE_IDENTIFIER_OFFSET: usize = 4;
 const MESSAGE_IDENTIFIER_BYTES: usize = 2;
+const MAXIMUM_REQUESTS_IN_FLIGHT: usize = 4;
 const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 const READ_DEADLINES: [Duration; 4] = [
     Duration::from_millis(250),
@@ -105,14 +110,117 @@ impl From<NetaudioError> for TransportError {
     }
 }
 
-pub struct DeviceTransport {
+type Reply = Result<Vec<u8>, io::ErrorKind>;
+
+struct Exchanges {
     socket: UdpSocket,
+    local: SocketAddr,
+    observer: OnceLock<crate::capture::Observer>,
+    pending: Mutex<BTreeMap<u16, mpsc::UnboundedSender<Reply>>>,
+}
+
+struct Registration<'a> {
+    exchanges: &'a Exchanges,
+    identifier: u16,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        match self.exchanges.pending.lock() {
+            Ok(mut pending) => {
+                pending.remove(&self.identifier);
+            }
+            Err(error) => tracing::error!(%error, "could not release device request"),
+        }
+    }
+}
+
+impl Exchanges {
+    fn observe(
+        &self,
+        payload: &[u8],
+        source: SocketAddr,
+        destination: SocketAddr,
+        direction: &'static str,
+    ) {
+        if let Some(observer) = self.observer.get() {
+            observer.record(crate::capture::Packet {
+                observed_at: chrono::Utc::now(),
+                source,
+                destination,
+                direction,
+                payload: Arc::from(payload),
+            });
+        }
+    }
+
+    fn register(
+        &self,
+        identifier: u16,
+        sender: mpsc::UnboundedSender<Reply>,
+    ) -> Result<Registration<'_>, TransportError> {
+        self.pending
+            .lock()
+            .map_err(|_| TransportError::Network(io::Error::other("device request lock poisoned")))?
+            .insert(identifier, sender);
+        Ok(Registration {
+            exchanges: self,
+            identifier,
+        })
+    }
+
+    async fn receive(self: Arc<Self>, device: Ipv4Addr) {
+        let mut buffer = vec![0; MAXIMUM_DATAGRAM_BYTES];
+        let identifier_end = RESPONSE_MESSAGE_IDENTIFIER_OFFSET + MESSAGE_IDENTIFIER_BYTES;
+
+        loop {
+            let received = self.socket.recv_from(&mut buffer).await;
+            let Ok(pending) = self.pending.lock() else {
+                tracing::error!("device request lock poisoned");
+                return;
+            };
+
+            match received {
+                Ok((length, source)) => {
+                    let response = &buffer[..length];
+                    self.observe(response, source, self.local, "response");
+                    let identifier = response
+                        .get(RESPONSE_MESSAGE_IDENTIFIER_OFFSET..identifier_end)
+                        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+
+                    if source.ip() == IpAddr::V4(device)
+                        && let Some(sender) =
+                            identifier.and_then(|identifier| pending.get(&identifier))
+                        && sender.send(Ok(response.to_vec())).is_err()
+                    {
+                        tracing::debug!("device reply arrived after its request ended");
+                    }
+                }
+                Err(error) => {
+                    for sender in pending.values() {
+                        if sender.send(Err(error.kind())).is_err() {
+                            tracing::debug!("device request ended before its network error");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct DeviceTransport {
+    exchanges: Arc<Exchanges>,
+    receiver: JoinHandle<()>,
+    in_flight: Semaphore,
     address: DeviceAddress,
     host_mac: Option<[u8; 6]>,
-    next_identifier: u16,
-    receive_buffer: Vec<u8>,
-    local: SocketAddr,
-    observer: Option<crate::capture::Observer>,
+    next_identifier: Mutex<u16>,
+}
+
+impl Drop for DeviceTransport {
+    fn drop(&mut self) {
+        self.receiver.abort();
+    }
 }
 
 impl DeviceTransport {
@@ -137,20 +245,30 @@ impl DeviceTransport {
             })?;
         let socket = UdpSocket::bind((local_address, 0)).await?;
         let local = socket.local_addr()?;
+        let exchanges = Arc::new(Exchanges {
+            socket,
+            local,
+            observer: OnceLock::new(),
+            pending: Mutex::new(BTreeMap::new()),
+        });
 
         Ok(Self {
-            socket,
+            receiver: tokio::spawn(Arc::clone(&exchanges).receive(address.address)),
+            exchanges,
+            in_flight: Semaphore::new(MAXIMUM_REQUESTS_IN_FLIGHT),
             address,
             host_mac: Some(netaudio_core::netif::command_host_mac(local_address)),
-            next_identifier: 0,
-            receive_buffer: vec![0; MAXIMUM_DATAGRAM_BYTES],
-            local,
-            observer: None,
+            next_identifier: Mutex::new(0),
         })
     }
 
-    pub fn with_observer(mut self, observer: Option<crate::capture::Observer>) -> Self {
-        self.observer = observer;
+    pub fn with_observer(self, observer: Option<crate::capture::Observer>) -> Self {
+        if let Some(observer) = observer
+            && self.exchanges.observer.set(observer).is_err()
+        {
+            tracing::error!("device transport already has a packet observer");
+        }
+
         self
     }
 
@@ -161,15 +279,16 @@ impl DeviceTransport {
         destination: SocketAddr,
         direction: &'static str,
     ) {
-        if let Some(observer) = &self.observer {
-            observer.record(crate::capture::Packet {
-                observed_at: chrono::Utc::now(),
-                source,
-                destination,
-                direction,
-                payload: std::sync::Arc::from(payload),
-            });
-        }
+        self.exchanges
+            .observe(payload, source, destination, direction);
+    }
+
+    fn allocate_identifier(&self) -> Result<u16, TransportError> {
+        let mut identifier = self.next_identifier.lock().map_err(|_| {
+            TransportError::Network(io::Error::other("device identifier lock poisoned"))
+        })?;
+        *identifier = next_message_id(*identifier);
+        Ok(*identifier)
     }
 
     pub fn address(&self) -> DeviceAddress {
@@ -188,11 +307,11 @@ impl DeviceTransport {
     }
 
     pub fn local_address(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+        self.exchanges.socket.local_addr()
     }
 
     pub async fn execute(
-        &mut self,
+        &self,
         command: &Value,
         intent: CommandIntent,
     ) -> Result<Vec<u8>, TransportError> {
@@ -218,14 +337,24 @@ impl DeviceTransport {
                 let transmissions = repeat.max(1);
 
                 for transmission in 0..transmissions {
-                    if let Err(error) = self.socket.send_to(&prepared.packet, destination).await {
+                    if let Err(error) = self
+                        .exchanges
+                        .socket
+                        .send_to(&prepared.packet, destination)
+                        .await
+                    {
                         return Err(if transmission == 0 || intent == CommandIntent::Read {
                             TransportError::Network(error)
                         } else {
                             TransportError::WriteOutcomeUnknown(error.to_string())
                         });
                     }
-                    self.observe(&prepared.packet, self.local, destination, "request");
+                    self.observe(
+                        &prepared.packet,
+                        self.exchanges.local,
+                        destination,
+                        "request",
+                    );
 
                     if transmission + 1 < transmissions && interval_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(interval_ms)).await;
@@ -237,10 +366,12 @@ impl DeviceTransport {
         }
     }
 
-    fn prepare(&mut self, command: &Value) -> Result<netaudio_core::spec::Routed, TransportError> {
+    fn prepare(&self, command: &Value) -> Result<netaudio_core::spec::Routed, TransportError> {
         let serialized = serde_json::to_string(command)
             .map_err(|error| TransportError::InvalidCommand(error.to_string()))?;
-        let next_identifier = &mut self.next_identifier;
+        let mut next_identifier = self.next_identifier.lock().map_err(|_| {
+            TransportError::Network(io::Error::other("device identifier lock poisoned"))
+        })?;
         let prepared = build_routed_command(&serialized, self.host_mac, || {
             *next_identifier = next_message_id(*next_identifier);
             *next_identifier
@@ -249,14 +380,15 @@ impl DeviceTransport {
         Ok(prepared)
     }
 
-    pub async fn send_command(&mut self, command: &Value) -> Result<(), TransportError> {
+    pub async fn send_command(&self, command: &Value) -> Result<(), TransportError> {
         let prepared = self.prepare(command)?;
-        self.socket
+        self.exchanges
+            .socket
             .send_to(&prepared.packet, self.address.destination(prepared.target))
             .await?;
         self.observe(
             &prepared.packet,
-            self.local,
+            self.exchanges.local,
             self.address.destination(prepared.target),
             "request",
         );
@@ -264,7 +396,7 @@ impl DeviceTransport {
     }
 
     pub async fn request_command(
-        &mut self,
+        &self,
         command: &Value,
         intent: CommandIntent,
     ) -> Result<Vec<u8>, TransportError> {
@@ -283,17 +415,17 @@ impl DeviceTransport {
     }
 
     pub async fn request(
-        &mut self,
+        &self,
         build: impl FnOnce(u16) -> Result<Vec<u8>, NetaudioError>,
         target: Target,
         intent: CommandIntent,
     ) -> Result<Vec<u8>, TransportError> {
-        self.next_identifier = next_message_id(self.next_identifier);
-        let packet = build(self.next_identifier)?;
+        let identifier = self.allocate_identifier()?;
+        let packet = build(identifier)?;
         let operation = expected_operation(&packet, target)?;
         self.exchange(
             &packet,
-            self.next_identifier,
+            identifier,
             self.address.destination(target),
             intent,
             operation,
@@ -302,52 +434,47 @@ impl DeviceTransport {
     }
 
     async fn exchange(
-        &mut self,
+        &self,
         packet: &[u8],
         message_identifier: u16,
         destination: SocketAddr,
         intent: CommandIntent,
         expected_operation: Option<u16>,
     ) -> Result<Vec<u8>, TransportError> {
+        let failure = |message: String| match intent {
+            CommandIntent::Read => TransportError::Network(io::Error::other(message)),
+            CommandIntent::Write => TransportError::WriteOutcomeUnknown(message),
+        };
+        let _permit = self
+            .in_flight
+            .acquire()
+            .await
+            .map_err(|error| TransportError::Network(io::Error::other(error)))?;
+        let (sender, mut replies) = mpsc::unbounded_channel();
+        let _registration = self.exchanges.register(message_identifier, sender)?;
         let deadlines: &[Duration] = match intent {
             CommandIntent::Read => &READ_DEADLINES,
             CommandIntent::Write => &[WRITE_DEADLINE],
         };
 
         for duration in deadlines {
-            self.socket.send_to(packet, destination).await?;
-            self.observe(packet, self.local, destination, "request");
+            self.exchanges.socket.send_to(packet, destination).await?;
+            self.observe(packet, self.exchanges.local, destination, "request");
             let deadline = Instant::now() + *duration;
 
             loop {
-                let received =
-                    timeout_at(deadline, self.socket.recv_from(&mut self.receive_buffer)).await;
-                let (length, source) = match received {
-                    Ok(Ok(received)) => received,
-                    Ok(Err(error)) => {
-                        return Err(match intent {
-                            CommandIntent::Read => TransportError::Network(error),
-                            CommandIntent::Write => {
-                                TransportError::WriteOutcomeUnknown(error.to_string())
-                            }
-                        });
-                    }
+                let response = match timeout_at(deadline, replies.recv()).await {
+                    Ok(Some(Ok(response))) => response,
+                    Ok(Some(Err(kind))) => return Err(failure(io::Error::from(kind).to_string())),
+                    Ok(None) => return Err(failure("device receiver stopped".to_owned())),
                     Err(_) => break,
                 };
-                let response = &self.receive_buffer[..length];
-                self.observe(response, source, self.local, "response");
-                let identifier_end = RESPONSE_MESSAGE_IDENTIFIER_OFFSET + MESSAGE_IDENTIFIER_BYTES;
-                let received_identifier =
-                    response.get(RESPONSE_MESSAGE_IDENTIFIER_OFFSET..identifier_end);
 
-                if source.ip() == destination.ip()
-                    && received_identifier == Some(message_identifier.to_be_bytes().as_slice())
-                    && expected_operation.is_none_or(|operation| {
-                        response_envelope(response)
-                            .is_some_and(|response| matching_operation(operation, response.opcode))
-                    })
-                {
-                    return Ok(response.to_vec());
+                if expected_operation.is_none_or(|operation| {
+                    response_envelope(&response)
+                        .is_some_and(|response| matching_operation(operation, response.opcode))
+                }) {
+                    return Ok(response);
                 }
             }
         }

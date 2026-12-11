@@ -74,7 +74,7 @@ impl MeteringLease {
         metering_acknowledgement(&reply)
     }
 
-    pub async fn close(mut self) -> Result<()> {
+    pub async fn close(self) -> Result<()> {
         let reply = self
             .transport
             .request_command(&self.stop, CommandIntent::Write)

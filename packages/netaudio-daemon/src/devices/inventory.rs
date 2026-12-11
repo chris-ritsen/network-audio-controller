@@ -23,7 +23,7 @@ pub struct ChannelInventory {
 }
 
 pub async fn paged_inventory(
-    transport: &mut DeviceTransport,
+    transport: &DeviceTransport,
     kind: &str,
     protocol_identifier: u16,
     mut partial_observation: impl FnMut(&Map<String, Value>),
@@ -67,7 +67,7 @@ pub async fn paged_inventory(
     }
 }
 
-pub async fn device_name(transport: &mut DeviceTransport) -> Result<String, TransportError> {
+pub async fn device_name(transport: &DeviceTransport) -> Result<String, TransportError> {
     let response = transport
         .request(
             commands::build_device_name,
@@ -78,9 +78,7 @@ pub async fn device_name(transport: &mut DeviceTransport) -> Result<String, Tran
     parse_device_name(&response).ok_or(TransportError::MalformedResponse("device name"))
 }
 
-pub async fn channel_count(
-    transport: &mut DeviceTransport,
-) -> Result<ChannelCount, TransportError> {
+pub async fn channel_count(transport: &DeviceTransport) -> Result<ChannelCount, TransportError> {
     let response = transport
         .request(
             commands::build_channel_count,
@@ -91,7 +89,7 @@ pub async fn channel_count(
     parse_channel_count(&response).ok_or(TransportError::MalformedResponse("channel count"))
 }
 
-pub async fn settings(transport: &mut DeviceTransport) -> Result<DeviceSettings, TransportError> {
+pub async fn settings(transport: &DeviceTransport) -> Result<DeviceSettings, TransportError> {
     let response = transport
         .request(
             commands::build_device_settings,
@@ -102,9 +100,7 @@ pub async fn settings(transport: &mut DeviceTransport) -> Result<DeviceSettings,
     parse_device_settings(&response).ok_or(TransportError::MalformedResponse("device settings"))
 }
 
-pub async fn properties(
-    transport: &mut DeviceTransport,
-) -> Result<PropertyDirectory, TransportError> {
+pub async fn properties(transport: &DeviceTransport) -> Result<PropertyDirectory, TransportError> {
     let response = transport
         .request(
             commands::build_property_directory,
@@ -117,18 +113,41 @@ pub async fn properties(
 }
 
 pub async fn legacy_channels(
-    transport: &mut DeviceTransport,
+    transport: &DeviceTransport,
     counts: &ChannelCount,
 ) -> Result<ChannelInventory, TransportError> {
-    let mut inventory = ChannelInventory {
-        receivers: Vec::new(),
-        transmitters: Vec::new(),
-        audio: None,
-    };
+    let (receivers, names, transmitters) = tokio::join!(
+        legacy_receivers(transport, counts),
+        legacy_transmitter_names(transport, counts),
+        legacy_transmitters(transport, counts),
+    );
+    let (receivers, receiver_audio) = receivers?;
+    let names = names?;
+    let (mut transmitters, transmitter_audio) = transmitters?;
+
+    for channel in &mut transmitters {
+        if let Some((_, name)) = names.iter().find(|(number, _)| *number == channel.number) {
+            channel.friendly_name = Some(name.clone());
+        }
+    }
+
+    Ok(ChannelInventory {
+        receivers,
+        transmitters,
+        audio: receiver_audio.or(transmitter_audio),
+    })
+}
+
+async fn legacy_receivers(
+    transport: &DeviceTransport,
+    counts: &ChannelCount,
+) -> Result<(Vec<RxChannel>, Option<ChannelAudioMetadata>), TransportError> {
+    let mut receivers = Vec::new();
+    let mut audio = None;
     let mut starting_channel = 1;
     let mut seen = BTreeSet::new();
 
-    while inventory.receivers.len() < usize::from(counts.rx_count) {
+    while receivers.len() < usize::from(counts.rx_count) {
         let response = transport
             .request(
                 |identifier| commands::build_receivers_from(starting_channel, identifier),
@@ -136,9 +155,7 @@ pub async fn legacy_channels(
                 CommandIntent::Read,
             )
             .await?;
-        inventory.audio = inventory
-            .audio
-            .or_else(|| parse_channel_audio_metadata(&response));
+        audio = audio.or_else(|| parse_channel_audio_metadata(&response));
         let page = parse_rx_page(&response, starting_channel)
             .ok_or(TransportError::MalformedResponse("receiver channels"))?;
         let continues = page.len() == usize::from(RX_CHANNELS_PER_PAGE) || more_pages(&response);
@@ -152,24 +169,30 @@ pub async fn legacy_channels(
             }
         }
 
-        inventory.receivers.extend(page);
+        receivers.extend(page);
 
-        if !continues || last.is_none() || inventory.receivers.len() >= usize::from(counts.rx_count)
-        {
+        if !continues || last.is_none() || receivers.len() >= usize::from(counts.rx_count) {
             break;
         }
 
         starting_channel = next_channel(last, "receiver channel range")?;
     }
 
-    if inventory.receivers.len() != usize::from(counts.rx_count) {
+    if receivers.len() != usize::from(counts.rx_count) {
         return Err(TransportError::MalformedResponse(
             "receiver channel count disagrees with inventory",
         ));
     }
 
+    Ok((receivers, audio))
+}
+
+async fn legacy_transmitter_names(
+    transport: &DeviceTransport,
+    counts: &ChannelCount,
+) -> Result<Vec<(u16, String)>, TransportError> {
     if counts.tx_count == 0 {
-        return Ok(inventory);
+        return Ok(Vec::new());
     }
 
     let response = transport
@@ -179,13 +202,26 @@ pub async fn legacy_channels(
             CommandIntent::Read,
         )
         .await?;
-    let names = parse_tx_friendly_page(&response, 1).ok_or(TransportError::MalformedResponse(
+    parse_tx_friendly_page(&response, 1).ok_or(TransportError::MalformedResponse(
         "transmitter friendly names",
-    ))?;
-    starting_channel = 1;
-    seen.clear();
+    ))
+}
 
-    while inventory.transmitters.len() < usize::from(counts.tx_count) {
+async fn legacy_transmitters(
+    transport: &DeviceTransport,
+    counts: &ChannelCount,
+) -> Result<(Vec<TxChannel>, Option<ChannelAudioMetadata>), TransportError> {
+    let mut transmitters = Vec::new();
+    let mut audio = None;
+
+    if counts.tx_count == 0 {
+        return Ok((transmitters, audio));
+    }
+
+    let mut starting_channel = 1;
+    let mut seen = BTreeSet::new();
+
+    while transmitters.len() < usize::from(counts.tx_count) {
         let response = transport
             .request(
                 |identifier| commands::build_transmitters_from(starting_channel, identifier),
@@ -193,9 +229,7 @@ pub async fn legacy_channels(
                 CommandIntent::Read,
             )
             .await?;
-        inventory.audio = inventory
-            .audio
-            .or_else(|| parse_channel_audio_metadata(&response));
+        audio = audio.or_else(|| parse_channel_audio_metadata(&response));
         let page = parse_tx_info_page(&response, starting_channel)
             .ok_or(TransportError::MalformedResponse("transmitter channels"))?;
         let declared = response
@@ -214,7 +248,7 @@ pub async fn legacy_channels(
             }
         }
 
-        inventory.transmitters.extend(page);
+        transmitters.extend(page);
 
         if !continues || last.is_none() {
             break;
@@ -223,21 +257,13 @@ pub async fn legacy_channels(
         starting_channel = next_channel(last, "transmitter channel range")?;
     }
 
-    if inventory.transmitters.is_empty()
-        || inventory.transmitters.len() > usize::from(counts.tx_count)
-    {
+    if transmitters.is_empty() || transmitters.len() > usize::from(counts.tx_count) {
         return Err(TransportError::MalformedResponse(
             "transmitter channel count disagrees with inventory",
         ));
     }
 
-    for channel in &mut inventory.transmitters {
-        if let Some((_, name)) = names.iter().find(|(number, _)| *number == channel.number) {
-            channel.friendly_name = Some(name.clone());
-        }
-    }
-
-    Ok(inventory)
+    Ok((transmitters, audio))
 }
 
 fn more_pages(response: &[u8]) -> bool {

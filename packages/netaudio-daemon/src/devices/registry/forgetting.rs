@@ -184,8 +184,8 @@ impl DeviceRegistry {
         let name = tokio::select! {
             _ = self.cancellation.cancelled() => return Ok(()),
             result = tokio::time::timeout(REDISCOVERY_DEADLINE, async {
-                let mut transport = DeviceTransport::connect(address, self.local_address(address.address)).await?.with_observer(self.wire_observer());
-                inventory::device_name(&mut transport).await
+                let transport = DeviceTransport::connect(address, self.local_address(address.address)).await?.with_observer(self.wire_observer());
+                inventory::device_name(&transport).await
             }) => result.context("forgotten device probe timed out")??,
         };
         let mut services = previous.services.into_values();
