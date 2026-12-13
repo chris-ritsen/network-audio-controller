@@ -267,6 +267,7 @@ enum Scope {
         receivers: Vec<u16>,
         source_ipv4: std::net::Ipv4Addr,
         session_id: u64,
+        interface_endpoints: Vec<Endpoint>,
     },
 }
 
@@ -278,12 +279,22 @@ impl Scope {
                 receivers,
                 source_ipv4,
                 session_id,
+                interface_endpoints,
             } => {
                 receivers.contains(&identity.receiver_channel)
                     && identity.source_ipv4 == *source_ipv4
-                    && identity.session_id == *session_id
+                    && (identity.session_id == *session_id
+                        || identity.interface_endpoints == *interface_endpoints)
             }
         }
+    }
+
+    fn requested(&self, mut identity: Identity) -> Identity {
+        if let Self::Flow { session_id, .. } = self {
+            identity.session_id = *session_id;
+        }
+
+        identity
     }
 }
 
@@ -342,6 +353,7 @@ fn command_intent(
             receivers: receiver_channel_ids,
             source_ipv4,
             session_id,
+            interface_endpoints,
         },
     ))
 }
@@ -376,7 +388,11 @@ fn evaluate(
 
     let confirmed = inventory.map(|_| {
         let mut expected = expected.clone();
-        let mut observed = observed.clone();
+        let mut observed: Vec<_> = observed
+            .iter()
+            .cloned()
+            .map(|identity| scope.requested(identity))
+            .collect();
         expected.sort();
         observed.sort();
         expected == observed

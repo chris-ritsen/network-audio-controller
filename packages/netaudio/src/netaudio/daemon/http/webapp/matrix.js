@@ -377,7 +377,7 @@ export function RoutingMatrix({
     try {
       if (row.kind === "channel" && column.kind === "channel") {
         const subscribed = Boolean(state.subscription);
-        if (column.sourceKind === "external") {
+        if (column.sourceKind === "external" && !subscribed) {
           const outcome = await runAction(
             t("Route external audio to {device} {channel}", {
               device: row.label,
@@ -385,12 +385,7 @@ export function RoutingMatrix({
             }),
             () =>
               api.subscribeExternal(
-                externalSubscriptionRequest(
-                  column,
-                  requestName,
-                  row.number,
-                  subscribed,
-                ),
+                externalSubscriptionRequest(column, requestName, row.number),
               ),
           );
           if (
@@ -402,7 +397,6 @@ export function RoutingMatrix({
               row.number,
               column.sourceKey,
               column.number,
-              subscribed,
             );
           }
           return;

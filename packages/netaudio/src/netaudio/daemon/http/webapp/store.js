@@ -1,6 +1,7 @@
 import { batch, computed, signal } from "./lib/preact.js";
 import { readInventoryCache, writeInventoryCache } from "./inventory-cache.js";
 import { inventoryFilters, matchesDeviceFilters } from "./device-filters.js";
+import { externalAssignments } from "./external-sources.js";
 import * as format from "./format.js";
 import { dismiss, held, narrowed, refreshView } from "./held-view.js";
 import {
@@ -285,11 +286,11 @@ export async function requestSubscriptionChanges(changes, perform) {
   return applied;
 }
 
-export function markExternalPending(receiver, channel, sourceKey, slot, clear) {
+export function markExternalPending(receiver, channel, sourceKey, slot) {
   markPending({
     rx_device: receiver,
     rx_channel: channel,
-    action: clear ? "remove" : "add",
+    action: "add",
     external_source_key: sourceKey,
     external_slot: slot,
   });
@@ -317,19 +318,14 @@ export function clearPendingForDevice(device) {
       (device.subscriptions || []).find(
         (entry) => entry.rx_channel_number === Number(number),
       );
-    const externalIdentities = (device.receiver_flows || []).flatMap(
-      (flow) => flow.effective_subscription_identities || [],
-    );
-    const externalMatch = externalIdentities.some(
-      (identity) =>
+    const externalMatch = externalAssignments(device).some(
+      ({ identity, sourceKey }) =>
         identity.receiver_channel === Number(number) &&
-        `${identity.source_ipv4}/${identity.session_id}` ===
-          entry.external_source_key &&
+        sourceKey === entry.external_source_key &&
         identity.flow_slot === entry.external_slot,
     );
     const confirmed = entry.external_source_key
-      ? device.receiver_flow_completeness === "complete" &&
-        (entry.action === "remove" ? !externalMatch : externalMatch)
+      ? device.receiver_flow_completeness === "complete" && externalMatch
       : channel &&
         (entry.action === "remove"
           ? !subscription?.tx_device

@@ -420,8 +420,16 @@ impl DeviceRegistry {
                 .as_u64()
                 .and_then(|slot| u16::try_from(slot).ok())
                 .context("external flow slot is invalid")?;
+            let session = self
+                .model
+                .announced_external_session(
+                    &identity["source_ipv4"],
+                    &identity["session_id"],
+                    &subscription["interface_endpoints"],
+                )?
+                .unwrap_or_else(|| session.to_string());
             groups
-                .entry((source.into(), session.to_string()))
+                .entry((source.into(), session))
                 .or_default()
                 .push((number.parse()?, slot));
         }

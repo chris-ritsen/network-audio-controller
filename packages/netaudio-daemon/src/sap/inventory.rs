@@ -105,6 +105,25 @@ impl Flow {
         Ok(())
     }
 
+    fn carries_stream_of(&self, other: &Self) -> bool {
+        let stream = |flow: &Self| {
+            flow.announcement
+                .description
+                .routable_audio
+                .as_ref()
+                .map(|audio| {
+                    (
+                        flow.announcement.identity.source_ipv4,
+                        audio.primary_destination_address.clone(),
+                        audio.secondary_destination_address.clone(),
+                        audio.destination_port,
+                    )
+                })
+        };
+
+        stream(self).is_some_and(|stream_identity| Some(stream_identity) == stream(other))
+    }
+
     fn value(&self) -> Value {
         let packet = &self.announcement.packet;
         let description = &self.announcement.description;
@@ -285,6 +304,29 @@ impl Inventory {
 
             flow
         };
+        if kind == ChangeKind::Added {
+            let superseded: Vec<_> = self
+                .flows
+                .iter()
+                .filter(|(_, entry)| entry.flow.carries_stream_of(&flow))
+                .map(|(identity, _)| identity.clone())
+                .collect();
+
+            for identity in superseded {
+                let entry = self
+                    .flows
+                    .remove(&identity)
+                    .context("superseded SAP flow is absent")?;
+                self.deadlines.remove(&entry.expiry_key);
+                changes.push(Change {
+                    kind: ChangeKind::Deleted,
+                    identity,
+                    flow: None,
+                    expires_monotonic: None,
+                });
+            }
+        }
+
         let value = flow.value();
         let expires_monotonic = Some(flow.expires_monotonic);
         let expiry_key = self

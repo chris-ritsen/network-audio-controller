@@ -197,7 +197,32 @@ impl ReadModel {
             "change": change.kind,
             "identity": change.identity,
             "flow": flow,
-        }))
+        }))?;
+
+        if change.kind != crate::sap::inventory::ChangeKind::Refreshed {
+            state.reconcile_devices()?;
+        }
+
+        Ok(())
+    }
+
+    pub fn announced_external_session(
+        &self,
+        source: &Value,
+        session: &Value,
+        endpoints: &Value,
+    ) -> Result<Option<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("device state lock poisoned"))?;
+        Ok(crate::sap::correlation::announced_session(
+            &state.snapshot_fields["external_flows"],
+            source,
+            session,
+            endpoints,
+        )
+        .map(|(session, _)| session))
     }
 
     pub fn fresh_external_flow(
@@ -587,6 +612,7 @@ impl State {
             for status in &self.managed_status {
                 status.apply(record)?;
             }
+            crate::sap::correlation::annotate(record, &self.snapshot_fields["external_flows"]);
         }
         let removed: Vec<_> = self
             .devices

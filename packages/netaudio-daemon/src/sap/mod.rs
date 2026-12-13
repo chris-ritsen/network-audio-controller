@@ -1,3 +1,4 @@
+pub mod correlation;
 pub mod inventory;
 mod service;
 
