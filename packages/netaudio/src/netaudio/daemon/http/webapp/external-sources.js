@@ -53,7 +53,7 @@ export function externalSourcesWithAssignments(discovered, devices) {
   return sources;
 }
 
-export function externalColumns(flows, filter = "") {
+export function externalColumns(flows, expandedSet, filter = "") {
   const entries = [];
   for (const flow of Object.values(flows)) {
     const hasSlots =
@@ -86,20 +86,22 @@ export function externalColumns(flows, filter = "") {
       device: null,
       reason,
     };
+    const expanded = expandedSet.has(label);
     entries.push({
       ...common,
       kind: "device",
-      expanded: true,
+      expanded,
       channelCount: count,
     });
-    entries.push(
-      ...channels.map((channel) => ({
-        ...common,
-        ...channel,
-        channel,
-        kind: "channel",
-      })),
-    );
+    if (expanded)
+      entries.push(
+        ...channels.map((channel) => ({
+          ...common,
+          ...channel,
+          channel,
+          kind: "channel",
+        })),
+      );
   }
   return entries;
 }
@@ -127,8 +129,23 @@ export function externalSubscriptionRequest(column, receiver, channel) {
 
 export function externalCellState(row, column, pending) {
   const flow = column.flow;
-  if (row.kind !== "channel" || column.kind !== "channel")
-    return { kind: "empty" };
+  if (row.kind !== "channel" || column.kind !== "channel") {
+    const assignments = externalAssignments(row.device).filter(
+      ({ identity, sourceKey }) =>
+        sourceKey === column.sourceKey &&
+        (column.kind !== "channel" || identity.flow_slot === column.number) &&
+        (row.kind === "device" ||
+          (row.kind === "channel"
+            ? identity.receiver_channel === row.number
+            : row.channels.some(
+                (channel) => channel.number === identity.receiver_channel,
+              ))),
+    );
+    if (!assignments.length) return { kind: "empty" };
+    if (row.kind === "channel")
+      return { kind: "partial", subscription: assignments[0].identity };
+    return { count: assignments.length, kind: "aggregate", severity: "ok" };
+  }
   if (
     pending?.external_source_key === column.sourceKey &&
     pending.external_slot === column.number

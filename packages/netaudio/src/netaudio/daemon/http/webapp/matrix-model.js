@@ -251,6 +251,7 @@ export function buildMatrixModel({
   columns.push(
     ...externalColumns(
       externalSourcesWithAssignments(externalFlows, devices),
+      expandedTransmitters,
       transmitterFilter,
     ),
   );
