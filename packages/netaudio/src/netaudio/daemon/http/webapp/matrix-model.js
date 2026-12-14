@@ -5,6 +5,7 @@ import { signal } from "./lib/preact.js";
 import { deviceRequestName, pendingKey } from "./store.js";
 import { selfConnectionTargetState } from "./self-connection.js";
 import {
+  externalAssignments,
   externalCellState,
   externalSourcesWithAssignments,
 } from "./external-sources.js";
@@ -263,6 +264,16 @@ export function buildMatrixModel({
     subscriptionsFor,
     groups,
   );
+  const externalChannels = new Map(
+    sorted.map((device) => [
+      format.deviceLabel(device),
+      new Set(
+        externalAssignments(device).map(
+          ({ identity }) => identity.receiver_channel,
+        ),
+      ),
+    ]),
+  );
   for (const entry of rows) {
     if (entry.kind !== "channel" && entry.expanded) continue;
     const channels = entry.kind === "channel" ? [entry] : entry.channels;
@@ -274,7 +285,10 @@ export function buildMatrixModel({
       const subscription = subscriptionIndex
         .get(entry.label)
         .get(channel.number);
-      return subscription ? [subscriptionSeverity(subscription)] : [];
+      if (subscription) return [subscriptionSeverity(subscription)];
+      return externalChannels.get(entry.label).has(channel.number)
+        ? ["ok"]
+        : [];
     });
     if (!severities.length) continue;
     const worst = severityName(Math.max(...severities.map(severityRank)));
