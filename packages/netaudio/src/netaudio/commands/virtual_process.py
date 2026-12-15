@@ -191,12 +191,13 @@ def _linux_process_exit_waiter(pid: int) -> Iterator[Callable[[float], bool]]:
 
 @contextmanager
 def _kqueue_process_exit_waiter(pid: int) -> Iterator[Callable[[float], bool]]:
-    event_queue = select.kqueue()
-    process_event = select.kevent(
+    kernel_queue = cast(Any, select)
+    event_queue = kernel_queue.kqueue()
+    process_event = kernel_queue.kevent(
         pid,
-        filter=select.KQ_FILTER_PROC,
-        flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
-        fflags=select.KQ_NOTE_EXIT,
+        filter=kernel_queue.KQ_FILTER_PROC,
+        flags=kernel_queue.KQ_EV_ADD | kernel_queue.KQ_EV_ENABLE,
+        fflags=kernel_queue.KQ_NOTE_EXIT,
     )
     try:
         event_queue.control([process_event], 0, 0)

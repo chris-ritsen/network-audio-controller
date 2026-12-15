@@ -157,7 +157,7 @@ async def _engine_exchange(method: str, path: str, payload: bytes, timeout: floa
 async def _exchange(method: str, path: str, body, timeout: float, *, own_engine: bool = True) -> tuple[int, Any]:
     payload = json.dumps(body).encode() if body is not None else b""
     endpoint, connection = await _reach(own_engine=own_engine)
-    if endpoint is None:
+    if endpoint is None or connection is None:
         return await _engine_exchange(method, path, payload, timeout)
     reader, writer = connection
 
@@ -417,7 +417,7 @@ async def stream_daemon_events(*, handshake_timeout: float = 5.0) -> AsyncIterat
     except DaemonUnavailable as exception:
         logger.debug(f"Daemon event connection failed: {exception}")
         return
-    if endpoint is None:
+    if endpoint is None or connection is None:
         async for event in _engine_events(handshake_timeout):
             yield event
         return
