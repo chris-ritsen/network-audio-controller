@@ -129,10 +129,6 @@ jobs:
             platform: macos
             architecture: arm64
             library: target/release/libnetaudio_core.dylib
-          - runner: macos-15-intel
-            platform: macos
-            architecture: x86_64
-            library: target/release/libnetaudio_core.dylib
           - runner: windows-latest
             platform: windows
             architecture: x86_64

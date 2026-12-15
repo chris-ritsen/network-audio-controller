@@ -77,10 +77,6 @@ jobs:
             platform: macos
             architecture: arm64
             artifact: macos-arm64
-          - runner: macos-15-intel
-            platform: macos
-            architecture: x86_64
-            artifact: macos-x86_64
           - runner: windows-latest
             platform: windows
             architecture: x86_64
