@@ -133,6 +133,11 @@ def prepare_version(requested):
     version = requested or current
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ReleaseError(f"{version} is not a release version.")
+    notes = f"docs/releases/v{version}.md"
+    if subprocess.run(["git", "ls-files", "--error-unmatch", notes], cwd=ROOT, capture_output=True).returncode != 0:
+        raise ReleaseError(f"Write the release notes in {notes} and commit them before releasing.")
+    if not (ROOT / notes).read_text().strip():
+        raise ReleaseError(f"{notes} is empty.")
     if version in published_versions():
         raise ReleaseError(f"netaudio {version} is already on PyPI; pass VERSION= with the next version.")
     tag = f"v{version}"

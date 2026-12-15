@@ -38,6 +38,8 @@ jobs:
             echo "tag v$tag does not match pyproject.toml version $version" >&2
             exit 1
           fi
+      - name: Require release notes
+        run: test -s "docs/releases/${GITHUB_REF_NAME}.md"
       - run: |
           version="${GITHUB_REF_NAME#v}"
           if curl -fsSL https://pypi.org/pypi/netaudio/json | python3 -c 'import json, sys; sys.exit(sys.argv[1] in json.load(sys.stdin)["releases"])' "$version"; then
@@ -285,12 +287,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
+          body_path: docs/releases/${{ github.ref_name }}.md
           files: artifacts/*
 
   publish-pypi:
