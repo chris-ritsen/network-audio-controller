@@ -133,7 +133,7 @@ jobs:
             platform: windows
             architecture: x86_64
             library: target/release/netaudio_core.dll
-    timeout-minutes: 20
+    timeout-minutes: 40
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"

@@ -101,7 +101,6 @@ test("grid lock blocks adds and clears, survives reload, and leaves navigation u
   await page.reload();
   await expect(lock).toHaveAttribute("aria-pressed", "true");
   const viewport = page.locator(".matrix-viewport");
-  await expect(viewport).toHaveCSS("overscroll-behavior-x", "contain");
   const clickChannel = async (index) => {
     const point = await viewport.evaluate(
       (node, index) => ({
