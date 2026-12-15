@@ -116,7 +116,7 @@ replacement intent. Another receiver remains independent. Source deletion via
 retires its media worker. A remote receiver detects withdrawal or expiry and
 retires its own media resources.
 
-Cancelled or completed contexts do not authorize reuse of an old network tuple.
+Canceled or completed contexts do not authorize reuse of an old network tuple.
 Source allocations and receiver destinations are single-use within this finite
 runtime. After a destination has been owned and retired, another Set requires
 fresh configuration and explicit source/destination authority. Restarting the
