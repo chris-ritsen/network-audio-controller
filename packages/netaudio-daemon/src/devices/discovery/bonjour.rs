@@ -90,10 +90,29 @@ const FLAG_ADD: u32 = 0x2;
 const FLAG_SHARE_CONNECTION: u32 = 0x4000;
 const PROTOCOL_IPV4: u32 = 0x1;
 const NO_ERROR: i32 = 0;
+const NO_MEMORY: i32 = -65539;
+const BAD_INTERFACE_INDEX: i32 = -65552;
+const NO_AUTHORIZATION: i32 = -65555;
+const SERVICE_NOT_RUNNING: i32 = -65563;
+const TIMEOUT: i32 = -65568;
+const DEFUNCT_CONNECTION: i32 = -65569;
 const POLICY_DENIED: i32 = -65570;
 const DOMAIN: &str = "local.";
 
 type InstanceKey = (&'static str, String, u32);
+
+fn status(code: i32) -> &'static str {
+    match code {
+        NO_MEMORY => "the system Bonjour service ran out of memory",
+        BAD_INTERFACE_INDEX => "the network interface is no longer available",
+        NO_AUTHORIZATION => "the app does not declare this Bonjour service type",
+        SERVICE_NOT_RUNNING => "the system Bonjour service is not running",
+        TIMEOUT => "the system Bonjour service timed out",
+        DEFUNCT_CONNECTION => "the connection to the system Bonjour service was lost",
+        POLICY_DENIED => "local network access is not allowed",
+        _ => "the system Bonjour service reported an unknown error",
+    }
+}
 
 #[derive(Clone)]
 enum Subject {
@@ -341,10 +360,10 @@ fn properties(record: &[u8]) -> Result<BTreeMap<String, Option<String>>> {
 impl Connection {
     fn open(service_types: &[&'static str], interfaces: &BTreeSet<u32>) -> Result<Self> {
         let mut main: ServiceReference = std::ptr::null_mut();
-        let status = unsafe { DNSServiceCreateConnection(&mut main) };
+        let code = unsafe { DNSServiceCreateConnection(&mut main) };
 
-        if status != NO_ERROR {
-            bail!("connect to the system Bonjour service: error {status}");
+        if code != NO_ERROR {
+            bail!("connect to the system Bonjour service: {}", status(code));
         }
 
         let mut connection = Self {
@@ -387,7 +406,7 @@ impl Connection {
         let domain = CString::new(DOMAIN).context("domain contains a NUL byte")?;
         let mut context = self.context(Subject::Browse(service_type));
         let mut reference = self.main;
-        let status = unsafe {
+        let code = unsafe {
             DNSServiceBrowse(
                 &mut reference,
                 FLAG_SHARE_CONNECTION,
@@ -399,8 +418,11 @@ impl Connection {
             )
         };
 
-        if status != NO_ERROR {
-            bail!("browse for {service_type} on interface {interface}: error {status}");
+        if code != NO_ERROR {
+            bail!(
+                "browse for {service_type} on interface {interface}: {}",
+                status(code)
+            );
         }
 
         Ok(Operation {
@@ -417,7 +439,7 @@ impl Connection {
             CString::new(name.as_str()).context("service name contains a NUL byte")?;
         let mut context = self.context(Subject::Instance(instance.clone()));
         let mut reference = self.main;
-        let status = unsafe {
+        let code = unsafe {
             DNSServiceResolve(
                 &mut reference,
                 FLAG_SHARE_CONNECTION,
@@ -430,8 +452,8 @@ impl Connection {
             )
         };
 
-        if status != NO_ERROR {
-            bail!("resolve {name} on interface {interface}: error {status}");
+        if code != NO_ERROR {
+            bail!("resolve {name} on interface {interface}: {}", status(code));
         }
 
         self.instances.insert(
@@ -466,7 +488,7 @@ impl Connection {
         let target = CString::new(host).context("host name contains a NUL byte")?;
         let mut context = self.context(Subject::Instance(instance.clone()));
         let mut reference = self.main;
-        let status = unsafe {
+        let code = unsafe {
             DNSServiceGetAddrInfo(
                 &mut reference,
                 FLAG_SHARE_CONNECTION,
@@ -478,8 +500,8 @@ impl Connection {
             )
         };
 
-        if status != NO_ERROR {
-            bail!("look up the address of {host}: error {status}");
+        if code != NO_ERROR {
+            bail!("look up the address of {host}: {}", status(code));
         }
 
         if let Some(state) = self.instances.get_mut(instance) {
@@ -519,10 +541,13 @@ impl Connection {
             .context("wait for the system Bonjour service")?;
 
         loop {
-            let status = unsafe { DNSServiceProcessResult(self.main) };
+            let code = unsafe { DNSServiceProcessResult(self.main) };
 
-            if status != NO_ERROR {
-                bail!("the system Bonjour service stopped answering: error {status}");
+            if code != NO_ERROR {
+                bail!(
+                    "the system Bonjour service stopped answering: {}",
+                    status(code)
+                );
             }
 
             if !pending(socket.get_ref().0)? {
@@ -761,7 +786,7 @@ impl Discovery {
             Reply::Failure {
                 subject: Subject::Browse(service_type),
                 code,
-            } => bail!("browsing for {service_type} failed: error {code}"),
+            } => bail!("browsing for {service_type} failed: {}", status(code)),
             Reply::Failure {
                 subject: Subject::Instance(instance),
                 code,
