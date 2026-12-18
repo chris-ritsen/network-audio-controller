@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,7 @@ pub enum NetaudioEngineReply {
 struct Engine {
     cancellation: CancellationToken,
     executor: tokio::runtime::Handle,
+    failure: Arc<OnceLock<String>>,
     local: Local,
     thread: JoinHandle<()>,
 }
@@ -241,6 +242,29 @@ pub extern "C" fn netaudio_engine_running() -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn netaudio_engine_failure(message: *mut c_char, capacity: usize) -> bool {
+    let failure = ENGINE.lock().ok().and_then(|engine| {
+        engine
+            .as_ref()
+            .filter(|engine| engine.thread.is_finished())
+            .map(|engine| {
+                engine
+                    .failure
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| "The engine stopped unexpectedly".to_owned())
+            })
+    });
+
+    let Some(failure) = failure else {
+        return false;
+    };
+
+    unsafe { describe(&failure, message, capacity) };
+    true
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn netaudio_engine_network_changed() {
     #[cfg(target_os = "ios")]
     netaudio_daemon::network::interfaces_changed();
@@ -342,12 +366,14 @@ fn start(configuration: Configuration, plan: Plan) -> Result<()> {
     });
     let deadline = plan.deadline;
     let cancellation = CancellationToken::new();
+    let failure = Arc::new(OnceLock::new());
     let (report, reported) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("netaudio-engine".to_owned())
         .spawn({
             let cancellation = cancellation.clone();
-            move || serve(configuration, cancellation, report, plan)
+            let failure = Arc::clone(&failure);
+            move || serve(configuration, cancellation, report, failure, plan)
         })
         .context("start the engine thread")?;
     let reported = match deadline {
@@ -360,6 +386,7 @@ fn start(configuration: Configuration, plan: Plan) -> Result<()> {
             *engine = Some(Engine {
                 cancellation,
                 executor,
+                failure,
                 local,
                 thread,
             });
@@ -408,6 +435,7 @@ fn serve(
     configuration: Configuration,
     cancellation: CancellationToken,
     report: mpsc::Sender<Result<(Local, tokio::runtime::Handle)>>,
+    failure: Arc<OnceLock<String>>,
     plan: Plan,
 ) {
     let executor = match tokio::runtime::Builder::new_multi_thread()
@@ -456,6 +484,7 @@ fn serve(
 
         if let Err(error) = engine.await {
             tracing::error!(error = %format_args!("{error:#}"), "the engine stopped after a failure");
+            failure.get_or_init(|| format!("{error:#}"));
         }
     });
 }

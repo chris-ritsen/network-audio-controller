@@ -50,6 +50,8 @@ void netaudio_engine_cancel(uint64_t request);
 
 bool netaudio_engine_running(void);
 
+bool netaudio_engine_failure(char *message, uintptr_t capacity);
+
 void netaudio_engine_network_changed(void);
 
 #ifdef __cplusplus
