@@ -9,11 +9,12 @@ use tokio::sync::Notify;
 
 pub(crate) fn resource_paths(path: &Path) -> BTreeSet<PathBuf> {
     let mut paths = BTreeSet::new();
-    resolve_observed_path(path, &mut paths, 0);
+    let resolved = resolve_observed_path(path, &mut paths, 0);
+    paths.insert(resolved);
     paths
 }
 
-fn resolve_observed_path(path: &Path, paths: &mut BTreeSet<PathBuf>, depth: usize) -> PathBuf {
+fn resolve_observed_path(path: &Path, links: &mut BTreeSet<PathBuf>, depth: usize) -> PathBuf {
     let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
@@ -23,21 +24,20 @@ fn resolve_observed_path(path: &Path, paths: &mut BTreeSet<PathBuf>, depth: usiz
             }
             component => {
                 resolved.push(component);
-                paths.insert(resolved.clone());
                 if depth < 40
                     && let Ok(target) = resolved.read_link()
                 {
+                    links.insert(resolved.clone());
                     let target = if target.is_absolute() {
                         target
                     } else {
                         resolved.parent().unwrap_or(Path::new(".")).join(target)
                     };
-                    resolved = resolve_observed_path(&target, paths, depth + 1);
+                    resolved = resolve_observed_path(&target, links, depth + 1);
                 }
             }
         }
     }
-    paths.insert(resolved.clone());
     resolved
 }
 
@@ -115,20 +115,14 @@ impl FileWatch {
         {
             anyhow::bail!("file observer failed: {error}");
         }
-        let mut observed = files.clone();
-        let mut directories = BTreeSet::new();
-        for file in files {
-            for parent in file
-                .ancestors()
-                .skip(1)
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                observed.insert(parent.to_owned());
-                if parent.is_dir() {
-                    directories.insert(parent.to_owned());
-                }
-            }
-        }
+        let directories: BTreeSet<PathBuf> = files
+            .iter()
+            .filter_map(|file| file.parent())
+            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            .map(Path::to_owned)
+            .collect();
+        let mut observed = files;
+        observed.extend(directories.iter().cloned());
         let replaced = std::mem::take(
             &mut *self
                 .replaced
