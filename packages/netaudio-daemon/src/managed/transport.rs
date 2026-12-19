@@ -144,6 +144,46 @@ fn rejected_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
     error.source().is_some_and(rejected_certificate)
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(super) fn connection_problem(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::libc::EHOSTDOWN) {
+        return "is not on the network".to_owned();
+    }
+
+    match error.kind() {
+        ErrorKind::HostUnreachable => "is not on the network".to_owned(),
+        ErrorKind::ConnectionRefused => "is not accepting connections".to_owned(),
+        ErrorKind::TimedOut => "did not answer".to_owned(),
+        ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown | ErrorKind::AddrNotAvailable => {
+            "cannot be reached from this computer's network".to_owned()
+        }
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::UnexpectedEof => "closed the connection".to_owned(),
+        kind if error.raw_os_error().is_some() => format!("could not be reached: {kind}"),
+        _ => format!("could not be reached: {error}"),
+    }
+}
+
+fn io_failure<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
+    if let Some(failure) = error.downcast_ref::<std::io::Error>() {
+        if failure.raw_os_error().is_some() {
+            return Some(failure);
+        }
+        if let Some(inner) = failure.get_ref()
+            && let Some(deeper) = io_failure(inner)
+        {
+            return Some(deeper);
+        }
+    }
+    error.source().and_then(io_failure)
+}
+
 fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(inner) = error
         .downcast_ref::<std::io::Error>()
@@ -238,6 +278,7 @@ impl Transport {
             .use_preconfigured_tls(configuration.clone())
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .connect_timeout(CONNECT_TIMEOUT)
             .no_proxy()
             .pool_max_idle_per_host(2)
             .build()
@@ -274,7 +315,15 @@ impl Transport {
         }
         let cause = root_cause(error);
         tracing::warn!(target, cause, "DDM could not be reached");
-        Error::Unreachable(format!("Could not reach DDM at {target}: {cause}"))
+        if error.is_timeout() {
+            return Error::Unreachable(format!("DDM at {host} did not answer"));
+        }
+        match io_failure(error) {
+            Some(failure) => {
+                Error::Unreachable(format!("DDM at {host} {}", connection_problem(failure)))
+            }
+            None => Error::Unreachable(format!("Could not reach DDM at {host}: {cause}")),
+        }
     }
 
     pub(super) async fn request(

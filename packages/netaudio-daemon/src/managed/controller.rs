@@ -144,7 +144,9 @@ impl Controller {
         let connection = async {
             let addresses = tokio::net::lookup_host((host.as_str(), port.get()))
                 .await
-                .map_err(|error| Error::Transport(format!("could not resolve {host}: {error}")))?;
+                .map_err(|_| {
+                    Error::Transport(format!("{host} could not be found on the network"))
+                })?;
             let mut connection = None;
             let mut failure = None;
 
@@ -155,7 +157,11 @@ impl Controller {
                         break;
                     }
                     Err(error) => {
-                        failure = Some(format!("could not connect to {address}: {error}"))
+                        failure = Some(format!(
+                            "{} {}",
+                            address.ip(),
+                            super::transport::connection_problem(&error)
+                        ))
                     }
                 }
             }
@@ -316,7 +322,11 @@ impl Session {
 
                 for frame in step.outgoing {
                     connection.stream.write_all(&frame).await.map_err(|error| {
-                        Error::Transport(format!("could not send a request to {peer}: {error}"))
+                        Error::Transport(format!(
+                            "{} {}",
+                            peer.ip(),
+                            super::transport::connection_problem(&error)
+                        ))
                     })?;
                 }
 
@@ -353,7 +363,11 @@ impl Session {
                     .read_exact(&mut bytes)
                     .await
                     .map_err(|error| {
-                        Error::Transport(format!("could not read a reply from {peer}: {error}"))
+                        Error::Transport(format!(
+                            "{} {}",
+                            peer.ip(),
+                            super::transport::connection_problem(&error)
+                        ))
                     })?;
                 received = Some((chrono::Utc::now(), tokio::time::Instant::now()));
                 received_bytes += bytes.len();
