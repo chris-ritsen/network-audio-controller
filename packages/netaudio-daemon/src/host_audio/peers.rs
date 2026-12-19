@@ -42,8 +42,15 @@ impl Peers {
         self.services.subscribe()
     }
 
-    pub fn observe(&self, service: DiscoveredService) {
-        if normalized_host(&service.server_name) == self.local_host {
+    pub fn observe(&self, mut service: DiscoveredService, networks: &[ipnet::IpNet]) {
+        if let Some(host) = service.property("hostname").filter(|host| !host.is_empty()) {
+            service.server_name = host.to_owned();
+        }
+        if networks
+            .iter()
+            .any(|network| network.addr() == std::net::IpAddr::V4(service.ipv4))
+            || normalized_host(&service.server_name) == self.local_host
+        {
             self.remove(&service.name);
             return;
         }

@@ -238,6 +238,7 @@ impl Service {
                 snapshots.contains_key(&host),
                 "Local host audio report is invalid"
             );
+            raw.retain(|name, _| snapshots.contains_key(name));
             let mut links = BTreeMap::new();
             if let Some(error) = &correlations.error {
                 notes.push(error.clone());

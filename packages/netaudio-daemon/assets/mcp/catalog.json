@@ -1115,7 +1115,13 @@
       "description": "One compact snapshot of the devices on the network, clock leaders, problems and Dante Domain Manager state. Devices that are off the network are not problems and are left out; list_devices shows them with when they were last seen. Its answer field is a one-sentence reply to say first. Use focused tools for channels, routes or forensic detail.",
       "input_schema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "include_details": {
+            "type": "boolean",
+            "description": "Include per-computer audio graphs, volume stages and power outlets.",
+            "default": false
+          }
+        },
         "required": [],
         "additionalProperties": false
       },

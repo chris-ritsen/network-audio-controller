@@ -347,7 +347,9 @@ impl Service {
 
     async fn dispatch(&self, tool: &Tool, arguments: &Value) -> Result<Value, CallError> {
         if tool.definition.name == "get_network_overview" {
-            return self.network_overview().await;
+            return self
+                .network_overview(arguments["include_details"] == true)
+                .await;
         }
         if tool.definition.name == "trace_signal" {
             let service = self

@@ -19,7 +19,7 @@ impl Service {
         instructions
     }
 
-    pub(super) async fn network_overview(&self) -> Result<Value, CallError> {
+    pub(super) async fn network_overview(&self, include_details: bool) -> Result<Value, CallError> {
         let records = self.model.records()?;
         let inventory = self.inventory().await?;
         let managed = self.managed.status()?;
@@ -87,7 +87,7 @@ impl Service {
         value["local_time"] = json!(now);
         value["streams"] = views::overview::streams(&self.stream_health(&records));
         if let Some(signal) = &self.signal {
-            match signal.overview().await {
+            match signal.overview(include_details).await {
                 Ok(Value::Object(fields)) => value
                     .as_object_mut()
                     .expect("constructed overview")
@@ -110,10 +110,12 @@ impl Service {
             value["wireless"] =
                 views::wireless::view(&wireless, &records, &self.shure.correlations.snapshot()?);
         }
-        match self.observations.outlets().await {
-            Ok(outlets) if !outlets.is_empty() => value["power_outlets"] = json!(outlets),
-            Ok(_) => {}
-            Err(error) => value["power_outlets_error"] = json!(error.to_string()),
+        if include_details {
+            match self.observations.outlets().await {
+                Ok(outlets) if !outlets.is_empty() => value["power_outlets"] = json!(outlets),
+                Ok(_) => {}
+                Err(error) => value["power_outlets_error"] = json!(error.to_string()),
+            }
         }
         let problems = value["open_issue_count"].as_u64().unwrap_or_default();
         let other = value["other_problems"].as_array().map_or(0, Vec::len);

@@ -33,6 +33,7 @@ impl Advertisement {
             .context("relay hostname is unavailable")?
             .to_owned();
         let mut properties = HashMap::from([
+            ("hostname".to_owned(), hostname.clone()),
             (
                 "host_audio".to_owned(),
                 if host_audio { "1" } else { "0" }.to_owned(),

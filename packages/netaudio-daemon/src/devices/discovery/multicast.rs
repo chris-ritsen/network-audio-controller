@@ -220,7 +220,7 @@ pub async fn run(
                                 browser.observed(index, service_type, service.get_fullname());
 
                                 if service_type == crate::relay::SERVICE_TYPE {
-                                    if let Some(peers) = &peers { peers.observe(discovered); }
+                                    if let Some(peers) = &peers { peers.observe(discovered, &networks); }
                                     None
                                 } else {
                                     Some(DiscoveryEvent::Resolved(discovered))

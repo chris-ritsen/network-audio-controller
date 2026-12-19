@@ -262,7 +262,7 @@ impl Service {
         self.context_conditions(&context)
     }
 
-    pub async fn overview(&self) -> Result<Value> {
+    pub async fn overview(&self, include_details: bool) -> Result<Value> {
         let mut context = self.context().await?;
         let mut value = json!({});
         let conditions = self.context_conditions(&context)?;
@@ -274,19 +274,23 @@ impl Service {
         if let Some(notes) = playing.get("notes") {
             value["playing_notes"] = notes.clone();
         }
-        let mut muted = Vec::new();
-        for (host, raw) in &context.raw {
-            let summary = crate::mcp::views::host_audio::view(raw, &json!({"section":"summary"}))
-                .map_err(|error| anyhow::anyhow!(error.message))?;
-            if host == &self.manager.host {
-                value["host_audio"] = summary;
-            } else {
-                if !value["other_computers_audio"].is_object() {
-                    value["other_computers_audio"] = json!({});
+        if include_details {
+            self.finish(&context, &mut value);
+            for (host, raw) in &context.raw {
+                let summary =
+                    crate::mcp::views::host_audio::view(raw, &json!({"section":"summary"}))
+                        .map_err(|error| anyhow::anyhow!(error.message))?;
+                if host == &self.manager.host {
+                    value["host_audio"] = summary;
+                } else {
+                    if !value["other_computers_audio"].is_object() {
+                        value["other_computers_audio"] = json!({});
+                    }
+                    value["other_computers_audio"][host] = summary;
                 }
-                value["other_computers_audio"][host] = summary;
             }
         }
+        let mut muted = Vec::new();
         for node in context.graph.nodes.values() {
             if let Details::Pulse(node) = &node.details
                 && node.entry.mute == Some(true)
@@ -311,7 +315,6 @@ impl Service {
         if !muted.is_empty() {
             value["muted"] = json!(unique(muted));
         }
-        self.finish(&context, &mut value);
         Ok(value)
     }
 

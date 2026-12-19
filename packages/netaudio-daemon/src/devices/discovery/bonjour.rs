@@ -665,7 +665,7 @@ impl Discovery {
 
         if discovered.service_type == crate::relay::SERVICE_TYPE {
             if let Some(peers) = &self.peers {
-                peers.observe(discovered);
+                peers.observe(discovered, &self.networks);
             }
             return Ok(());
         }
