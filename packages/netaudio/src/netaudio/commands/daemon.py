@@ -682,6 +682,37 @@ def mcp_call(
         raise typer.Exit(code=1)
 
 
+@app.command("mcp-pair", help="Pipe a single-use login code to your clipboard. Expires in ten minutes.")
+def mcp_pair(name: str):
+    from netaudio.daemon.mcp_oauth import pair
+
+    if sys.stdout.isatty():
+        raise typer.BadParameter("Pipe the code to a clipboard utility, for example: | pbcopy")
+    try:
+        typer.echo(pair(name), nl=False)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+
+@app.command("mcp-pairings", help="List named OAuth connections and pending approvals.")
+def mcp_pairings():
+    from netaudio.daemon.mcp_oauth import pairings
+
+    for name, state in pairings():
+        typer.echo(f"{name}  {state}")
+
+
+@app.command("mcp-unpair", help="Revoke one named connection or unused code.")
+def mcp_unpair(name: str):
+    from netaudio.daemon.mcp_oauth import unpair
+
+    try:
+        unpair(name)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"Revoked {name}.")
+
+
 @app.command("mcp-login-secret")
 def mcp_login_secret(
     secret: Optional[str] = typer.Option(

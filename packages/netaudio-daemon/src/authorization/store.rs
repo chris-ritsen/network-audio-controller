@@ -16,7 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
+const PAIRINGS: &str = "mcp_oauth_pairings";
+
+pub enum Login {
+    Password,
+    Pairing(String),
+}
+
 struct AuthorizationCode {
+    login: Login,
     client: String,
     redirect: String,
     challenge: String,
@@ -166,15 +174,55 @@ impl AuthorizationStore {
     }
 
     pub fn login_secret_configured(&self) -> Result<bool, AuthorizationError> {
-        Ok(self
-            .preferences
-            .snapshot()?
+        let preferences = self.preferences.snapshot()?;
+        Ok(preferences
             .get(LOGIN_SECRET_PREFERENCE)
             .and_then(|record| record.get("hash"))
-            .is_some_and(Value::is_string))
+            .is_some_and(Value::is_string)
+            || preferences
+                .get(PAIRINGS)
+                .and_then(Value::as_object)
+                .is_some_and(|entries| {
+                    entries
+                        .values()
+                        .any(|entry| entry["hash"].is_string() && live(entry))
+                }))
     }
 
-    pub fn verify_login_secret(&self, secret: &str) -> Result<bool, AuthorizationError> {
+    pub fn login(&self, secret: &str) -> Result<Option<Login>, AuthorizationError> {
+        if let Some((name, _)) = secret
+            .strip_prefix("na.")
+            .and_then(|value| value.split_once('.'))
+        {
+            let pairing = self.preferences.update(|document| {
+                let Some(entry) = document
+                    .get_mut(PAIRINGS)
+                    .and_then(|entries| entries.get_mut(name))
+                else {
+                    return Ok(None);
+                };
+                if !live(entry)
+                    || !entry["hash"].as_str().is_some_and(|expected| {
+                        constant_time_equal(expected.as_bytes(), digest(secret).as_bytes())
+                    })
+                {
+                    return Ok(None);
+                }
+                let identifier = token(CLIENT_IDENTIFIER_BYTES);
+                *entry = json!({
+                    "id": identifier,
+                    "expires_at": now_seconds() + AUTHORIZATION_CODE_LIFETIME_SECONDS as f64
+                });
+                Ok(Some(Login::Pairing(identifier)))
+            })?;
+            if pairing.is_some() {
+                return Ok(pairing);
+            }
+        }
+        Ok(self.verify_login_secret(secret)?.then_some(Login::Password))
+    }
+
+    fn verify_login_secret(&self, secret: &str) -> Result<bool, AuthorizationError> {
         let preferences = self.preferences.snapshot()?;
         let Some(record) = preferences.get(LOGIN_SECRET_PREFERENCE) else {
             return Ok(false);
@@ -229,6 +277,7 @@ impl AuthorizationStore {
 
     pub fn issue_code(
         &self,
+        login: Login,
         client: String,
         redirect: String,
         challenge: String,
@@ -244,6 +293,7 @@ impl AuthorizationStore {
         transient.codes.insert(
             digest(&code),
             AuthorizationCode {
+                login,
                 client,
                 redirect,
                 challenge,
@@ -260,7 +310,8 @@ impl AuthorizationStore {
         client: &str,
         redirect: Option<&str>,
         verifier: Option<&str>,
-    ) -> Result<String, AuthorizationError> {
+        name: &str,
+    ) -> Result<Value, AuthorizationError> {
         let mut transient = self
             .transient
             .lock()
@@ -286,23 +337,14 @@ impl AuthorizationStore {
             ));
         }
 
-        Ok(record.scope)
-    }
-
-    pub fn issue_tokens(
-        &self,
-        client: &str,
-        name: &str,
-        scope: &str,
-    ) -> Result<Value, AuthorizationError> {
-        Ok(self.preferences.update(|document| {
-            Ok(insert_tokens(
-                table(document, TOKENS_PREFERENCE)?,
-                client,
-                name,
-                scope,
-            ))
-        })?)
+        drop(transient);
+        let pairing = match &record.login {
+            Login::Password => None,
+            Login::Pairing(identifier) => Some(identifier.as_str()),
+        };
+        Ok(self
+            .preferences
+            .update(|document| insert_tokens(document, client, name, &record.scope, pairing))?)
     }
 
     pub fn refresh(
@@ -344,7 +386,7 @@ impl AuthorizationStore {
                 tokens.remove(&key);
             }
 
-            Ok(insert_tokens(tokens, client, name, scope))
+            insert_tokens(document, client, name, scope, record["pairing"].as_str())
         })?)
     }
 
@@ -422,8 +464,31 @@ fn now_seconds() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1_000.0
 }
 
-fn insert_tokens(tokens: &mut Map<String, Value>, client: &str, name: &str, scope: &str) -> Value {
+fn live(entry: &Value) -> bool {
+    entry["expires_at"]
+        .as_f64()
+        .is_some_and(|expires| expires > now_seconds())
+}
+
+fn insert_tokens(
+    document: &mut Map<String, Value>,
+    client: &str,
+    name: &str,
+    scope: &str,
+    pairing: Option<&str>,
+) -> Result<Value> {
     let now = now_seconds();
+    if let Some(identifier) = pairing {
+        let entry = table(document, PAIRINGS)?
+            .values_mut()
+            .find(|entry| entry["id"] == identifier && live(entry))
+            .ok_or_else(|| {
+                AuthorizationError::new("invalid_grant", "pairing expired or revoked")
+            })?;
+        entry["expires_at"] = json!(now + REFRESH_TOKEN_LIFETIME_SECONDS as f64);
+        entry["connected"] = json!(true);
+    }
+    let tokens = table(document, TOKENS_PREFERENCE)?;
     let access = token(TOKEN_BYTES);
     let refresh = token(TOKEN_BYTES);
     tokens.retain(|_, record| {
@@ -443,16 +508,17 @@ fn insert_tokens(tokens: &mut Map<String, Value>, client: &str, name: &str, scop
                 "client_name": name,
                 "expires_at": now + lifetime as f64,
                 "kind": kind,
+                "pairing": pairing,
                 "scope": scope,
             }),
         );
     }
 
-    json!({
+    Ok(json!({
         "access_token": access,
         "expires_in": ACCESS_TOKEN_LIFETIME_SECONDS,
         "refresh_token": refresh,
         "scope": scope,
         "token_type": "Bearer",
-    })
+    }))
 }

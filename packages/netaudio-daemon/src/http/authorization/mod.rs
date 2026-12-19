@@ -204,19 +204,7 @@ impl AuthorizationService {
             &base[url::Position::BeforeHost..url::Position::AfterPort],
             error,
         );
-        let mut response = response(StatusCode::OK, axum::response::Html(page));
-        let redirect = Url::parse(&request.redirect)
-            .map_err(|error| AuthorizationError::from(anyhow::Error::from(error)))?;
-        let policy = format!(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {}; frame-ancestors 'none'",
-            redirect.origin().ascii_serialization()
-        );
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&policy)
-                .map_err(|error| AuthorizationError::from(anyhow::Error::from(error)))?,
-        );
-        Ok(response)
+        Ok(response(StatusCode::OK, axum::response::Html(page)))
     }
 }
 
@@ -316,11 +304,9 @@ async fn authorize_decision(
     }
 
     let secret = value(&fields, "secret").unwrap_or_default().to_owned();
-    let accepted = service
-        .execute(move |store| store.verify_login_secret(&secret))
-        .await?;
+    let login = service.execute(move |store| store.login(&secret)).await?;
 
-    if !accepted {
+    let Some(login) = login else {
         tracing::warn!(%address, client = %request.client_name, "MCP login failed");
         return service.render_consent(
             &connection,
@@ -328,10 +314,11 @@ async fn authorize_decision(
             &request,
             Some("That login secret is not right."),
         );
-    }
+    };
 
     service.store.login_succeeded(&address)?;
     let code = service.store.issue_code(
+        login,
         request.client_id,
         request.redirect.clone(),
         request.challenge,
@@ -361,19 +348,13 @@ async fn exchange_token(
             )?;
 
             match value(&fields, "grant_type") {
-                Some("authorization_code") => {
-                    let scope = store.redeem_code(
-                        value(&fields, "code"),
-                        &client,
-                        value(&fields, "redirect_uri"),
-                        value(&fields, "code_verifier"),
-                    )?;
-                    store.issue_tokens(
-                        &client,
-                        record["client_name"].as_str().unwrap_or_default(),
-                        &scope,
-                    )
-                }
+                Some("authorization_code") => store.redeem_code(
+                    value(&fields, "code"),
+                    &client,
+                    value(&fields, "redirect_uri"),
+                    value(&fields, "code_verifier"),
+                    record["client_name"].as_str().unwrap_or_default(),
+                ),
                 Some("refresh_token") => store.refresh(value(&fields, "refresh_token"), &client),
                 _ => Err(AuthorizationError::new(
                     "unsupported_grant_type",
@@ -418,13 +399,10 @@ fn redirect(
         }
     }
 
-    let mut response = response(StatusCode::FOUND, ());
-    response.headers_mut().insert(
-        header::LOCATION,
-        HeaderValue::from_str(location.as_str())
-            .map_err(|error| AuthorizationError::from(anyhow::Error::from(error)))?,
-    );
-    Ok(response)
+    Ok(response(
+        StatusCode::OK,
+        axum::response::Html(page::handoff(&location)),
+    ))
 }
 
 fn response(status: StatusCode, body: impl IntoResponse) -> Response {

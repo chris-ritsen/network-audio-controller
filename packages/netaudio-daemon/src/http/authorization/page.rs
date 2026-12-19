@@ -81,6 +81,23 @@ button {{ font: inherit; padding: 0.6rem 1.2rem; border: 1px solid #aaa; backgro
     )
 }
 
+pub fn handoff(location: &url::Url) -> String {
+    let destination = escape(location.as_str());
+    let origin = escape(&location.origin().ascii_serialization());
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={destination}">
+<title>netaudio access</title>
+</head>
+<body><a href="{destination}" rel="noreferrer">Continue to {origin}</a></body>
+</html>"#
+    )
+}
+
 fn escape(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
 
