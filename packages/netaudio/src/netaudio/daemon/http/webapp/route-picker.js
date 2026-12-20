@@ -10,8 +10,17 @@ import {
   useRef,
   useState,
 } from "./lib/preact.js";
-import { deviceRequestName, scopedDevices as devices } from "./store.js";
+import {
+  deviceRequestName,
+  markExternalPending,
+  scopedDevices as devices,
+} from "./store.js";
 import { runAction } from "./actions.js";
+import {
+  externalSourceKey,
+  externalStreamLabel,
+  externalSubscriptionRequest,
+} from "./external-sources.js";
 import { selfConnectionTargetState } from "./self-connection.js";
 
 function transmitterEntries(sourceDevices) {
@@ -35,12 +44,45 @@ function transmitterEntries(sourceDevices) {
   return entries;
 }
 
+function externalEntries(flows) {
+  const entries = [];
+  for (const flow of Object.values(flows || {})) {
+    if (
+      !flow.routable ||
+      typeof flow.session_id !== "string" ||
+      !/^\d+$/.test(flow.session_id) ||
+      !(Date.parse(flow.expires_at) > Date.now()) ||
+      !Number.isInteger(flow.channel_count) ||
+      flow.channel_count < 1 ||
+      flow.channel_count > 65535
+    ) {
+      continue;
+    }
+    const sourceKey = externalSourceKey(flow);
+    const deviceLabel = externalStreamLabel(flow, flow.source_ipv4);
+    for (let slot = 1; slot <= flow.channel_count; slot += 1) {
+      entries.push({
+        external: true,
+        channelName: t("Channel {number}", { number: slot }),
+        deviceLabel,
+        flow,
+        online: true,
+        slot,
+        sourceKey,
+      });
+    }
+  }
+  return entries;
+}
+
 export function RoutePicker({
   onClose,
   receiver,
   receiveChannelNumber,
   receiveChannelName,
   subscription,
+  external,
+  externalFlows,
   sourceDevices,
 }) {
   const dialog = useRef(null);
@@ -53,8 +95,8 @@ export function RoutePicker({
   const requestName = deviceRequestName(receiver);
   const receiveChannel = receiver.channels?.receivers?.[receiveChannelNumber];
   const entries = useMemo(
-    () =>
-      transmitterEntries(
+    () => [
+      ...transmitterEntries(
         sourceDevices || format.sortedDevices(devices.value),
       ).filter(
         (entry) =>
@@ -62,8 +104,20 @@ export function RoutePicker({
           selfConnectionTargetState(receiver, receiveChannel, entry.device)
             .allowed,
       ),
-    [sourceDevices, devices.value, receiver, receiveChannel],
+      ...externalEntries(externalFlows),
+    ],
+    [sourceDevices, devices.value, receiver, receiveChannel, externalFlows],
   );
+  const routed = Boolean(
+    (subscription?.tx_device && subscription?.tx_channel) || external,
+  );
+  const isCurrent = (entry) =>
+    entry.external
+      ? !subscription?.tx_device &&
+        external?.sourceKey === entry.sourceKey &&
+        external?.identity.flow_slot === entry.slot
+      : subscription?.tx_channel === entry.channelName &&
+        subscription?.tx_device === entry.deviceLabel;
   const needle = query.trim().toLowerCase();
   const results = entries.filter(
     (entry) =>
@@ -83,7 +137,45 @@ export function RoutePicker({
     }
   }, []);
 
+  const applyExternal = async (entry) => {
+    if (busy || !receiver.online) return;
+    setError("");
+    setBusy(true);
+    const result = await runAction(
+      t("Route external audio to {device} {channel}", {
+        device: format.deviceLabel(receiver),
+        channel: receiveChannelName || receiveChannelNumber,
+      }),
+      () =>
+        api.subscribeExternal(
+          externalSubscriptionRequest(
+            { flow: entry.flow, number: entry.slot },
+            requestName,
+            receiveChannelNumber,
+          ),
+        ),
+    );
+    setBusy(false);
+    if (!result.ok) {
+      setError(result.error.message);
+      return;
+    }
+    if (result.result.arc_effective_state_confirmed !== true) {
+      markExternalPending(
+        requestName,
+        receiveChannelNumber,
+        entry.sourceKey,
+        entry.slot,
+      );
+    }
+    onClose();
+  };
+
   const apply = async (entry) => {
+    if (entry.external) {
+      await applyExternal(entry);
+      return;
+    }
     const target = selfConnectionTargetState(
       receiver,
       receiveChannel,
@@ -177,7 +269,7 @@ export function RoutePicker({
         </div>
         <div class="toolbar">
           ${
-            subscription?.tx_device && subscription?.tx_channel
+            routed
               ? html`<${Button} variant="danger" disabled=${busy || !receiver.online} onClick=${clear}>${t("Disconnect")}<//>`
               : null
           }
@@ -203,13 +295,10 @@ export function RoutePicker({
           results.length === 0
             ? html`<div class="palette-empty">${t("No matching transmit channels.")}</div>`
             : results.map((entry, index) => {
-                const active =
-                  subscription &&
-                  subscription.tx_channel === entry.channelName &&
-                  subscription.tx_device === entry.deviceLabel;
+                const active = isCurrent(entry);
                 return html`
                 <button type="button" disabled=${busy || !receiver.online}
-                  key=${`${entry.deviceLabel}/${entry.channelName}`}
+                  key=${entry.external ? `${entry.sourceKey}/${entry.slot}` : `${entry.deviceLabel}/${entry.channelName}`}
                   class=${`source-picker-entry${active ? " current" : ""}`}
                   aria-current=${active ? "true" : null}
                   onPointerEnter=${() => setHighlighted(index)}

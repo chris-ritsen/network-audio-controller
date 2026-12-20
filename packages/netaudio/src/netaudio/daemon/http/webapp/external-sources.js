@@ -30,6 +30,10 @@ export function externalAssignments(device) {
   });
 }
 
+export function externalStreamLabel(flow, sourceAddress) {
+  return `${flow?.flow_name || t("External audio")} · ${flow?.source_ipv4 || sourceAddress}`;
+}
+
 export function externalSourcesWithAssignments(discovered, devices) {
   const sources = { ...discovered };
   for (const device of Object.values(devices)) {
@@ -68,7 +72,7 @@ export function externalColumns(flows, expandedSet, filter = "") {
     if (!audio) continue;
     const count = hasSlots ? flow.channel_count : 0;
     const sourceKey = externalSourceKey(flow);
-    const label = `${flow.flow_name || t("External audio")} · ${flow.source_ipv4}`;
+    const label = externalStreamLabel(flow, flow.source_ipv4);
     if (filter && !label.toLowerCase().includes(filter.toLowerCase())) continue;
     const channels = Array.from({ length: count }, (_, index) => ({
       number: index + 1,
