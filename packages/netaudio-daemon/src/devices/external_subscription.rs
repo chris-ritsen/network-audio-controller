@@ -193,7 +193,7 @@ impl ExternalSubscription {
         result["request_acknowledged"] = json!(acknowledged);
         result["mutation_sent"] = json!(sent);
         result["message"] = json!(if !sent {
-            "complete fresh receiver-flow baseline was unavailable; no request was sent"
+            "the receiver's flows could not be read, so the subscription was not sent"
         } else if !acknowledged {
             "external receiver subscription was not acknowledged"
         } else if result["arc_effective_state_confirmed"] == true {

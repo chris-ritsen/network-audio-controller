@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 use crate::commands::{PROTOCOL_DANTE_FLOW, PROTOCOL_DANTE_FLOW_2801};
 use crate::protocol::{
-    is_modern_arc_protocol, response_envelope, RESULT_CODE_MORE_PAGES, RESULT_CODE_SUCCESS,
+    is_modern_arc_protocol, response_envelope, PROTOCOL_ID, RESULT_CODE_MORE_PAGES,
+    RESULT_CODE_SUCCESS,
 };
 use crate::responses::{
     parse_modern_arc_receiver_flow_status_page, parse_receiver_flow_page,
@@ -75,6 +76,10 @@ impl FlowInventory {
         protocol_id: u16,
         maximum_pages: usize,
     ) -> Result<Self, &'static str> {
+        let protocol_id = match family {
+            ReceiverFlowFamily::Fixed if protocol_id == PROTOCOL_ID => PROTOCOL_DANTE_FLOW,
+            _ => protocol_id,
+        };
         let supported = match family {
             ReceiverFlowFamily::Fixed => FIXED_RECEIVER_FLOW_PROTOCOL_IDS.contains(&protocol_id),
             ReceiverFlowFamily::Segmented => is_modern_arc_protocol(protocol_id),
