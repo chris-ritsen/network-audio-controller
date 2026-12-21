@@ -1,5 +1,8 @@
 import { html } from "./lib/preact.js";
-import { externalAssignments, externalStreamLabel } from "./external-sources.js";
+import {
+  externalAssignments,
+  externalStreamLabel,
+} from "./external-sources.js";
 import * as format from "./format.js";
 import { t } from "./i18n.js";
 import { Icon } from "./icons.js";
@@ -48,7 +51,7 @@ function channelSource(channel, flows) {
       ),
       tone: "good",
       good: true,
-      status: t("Subscribed to an external stream"),
+      status: t("Subscribed"),
     };
   }
   return null;
