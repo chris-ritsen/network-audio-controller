@@ -110,7 +110,7 @@ impl DeviceRegistry {
         };
 
         let operation = ControlOperation::ExternalSubscription(subscription.clone());
-        let (mut plan, command, identity) = {
+        let (mut plan, command, identity, key) = {
             let state = device
                 .state
                 .lock()
@@ -135,9 +135,15 @@ impl DeviceRegistry {
                 operation.plan(&state.record)?,
                 subscription.command(&state.record)?,
                 record["mac_address"].clone(),
+                state.record.key.clone(),
             )
         };
         if before.is_none() {
+            tracing::warn!(
+                device = key,
+                errors = ?completion.readback_errors,
+                "external subscription not sent because the receiver flows were not read"
+            );
             completion.observation =
                 Some(subscription.completion(&command, None, None, None, false)?);
             return Ok(completion);

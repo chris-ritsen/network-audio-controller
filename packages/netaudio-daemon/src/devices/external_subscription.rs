@@ -189,19 +189,21 @@ impl ExternalSubscription {
             .map_err(|error| invalid(error.to_string()))?,
         )
         .map_err(anyhow::Error::from)?;
-        result["result_code"] = json!(acknowledgement.map(|receipt| receipt.result_code));
+        result["result_code"] = json!(acknowledgement.as_ref().map(|receipt| receipt.result_code));
         result["request_acknowledged"] = json!(acknowledged);
         result["mutation_sent"] = json!(sent);
         result["message"] = json!(if !sent {
-            "the receiver's flows could not be read, so the subscription was not sent"
+            "Could not read what this device is receiving now, so nothing was changed."
+        } else if acknowledgement.is_none() {
+            "The device did not answer the subscription."
         } else if !acknowledged {
-            "external receiver subscription was not acknowledged"
+            "The device refused the subscription."
         } else if result["arc_effective_state_confirmed"] == true {
-            "external receiver subscription confirmed by complete fresh ARC readback"
+            "The device confirmed the subscription."
         } else if result["arc_effective_state_confirmed"] == false {
-            "request acknowledged but fresh ARC readback contradicted the requested identity"
+            "The device accepted the subscription but reports a different stream on this channel."
         } else {
-            "request acknowledged but complete fresh ARC readback was unavailable"
+            "The device accepted the subscription but has not confirmed it yet."
         });
 
         for field in [
