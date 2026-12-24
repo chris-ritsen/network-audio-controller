@@ -399,6 +399,24 @@ mod tests {
         assert!(flow["secondary_destination"].is_null());
     }
 
+    /// Captured from a receive-only device (no transmit channels) on the modern ARC
+    /// protocol: success with an 8-byte all-zero body.
+    #[test]
+    fn receive_only_device_reports_an_empty_transmitter_inventory() {
+        let mut inventory = FlowInventory::new(
+            FlowDirection::Transmitter,
+            crate::protocol::PROTOCOL_ARC_2809,
+            8,
+        )
+        .unwrap();
+        inventory
+            .accept(&page("28090012001f260000010000000000000000"))
+            .unwrap();
+        let complete = inventory.complete.expect("inventory complete");
+        assert_eq!(complete["reported_flow_count"], 0);
+        assert!(complete["flows"].as_array().unwrap().is_empty());
+    }
+
     #[test]
     fn repeated_page_is_rejected() {
         let first = include_str!("testdata/tx_flows_brooklyn2_28_flows_from_1.hex");

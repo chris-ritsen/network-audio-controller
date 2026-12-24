@@ -170,6 +170,17 @@ pub fn parse_transmitter_flow_status_page(response: &[u8]) -> Option<Transmitter
         &[RESULT_CODE_SUCCESS],
     )?;
     let body = envelope.body;
+    // A device with no transmit channels (a receive-only endpoint) answers with a short
+    // body and zero flow slots: an empty inventory, not a malformed page.
+    if body.len() >= 8 && body.len() < 12 && body.iter().all(|byte| *byte == 0) {
+        return Some(TransmitterFlowStatusPage {
+            maximum_flow_slots: 0,
+            reported_flow_count: 0,
+            flows: Vec::new(),
+            unparsed_records: Vec::new(),
+            raw_body_hexadecimal: bytes_to_hex(body),
+        });
+    }
     if body.len() < 12 {
         return None;
     }
