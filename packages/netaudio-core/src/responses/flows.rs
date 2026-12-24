@@ -1167,10 +1167,17 @@ fn parse_flow_record(
         }
     }
     let mut destinations = Vec::with_capacity(usize::from(destination_count));
+    let mut destination_slots = Vec::with_capacity(usize::from(destination_count));
     let mut multicast = true;
     let mut unicast = true;
     for index in 0..usize::from(destination_count) {
         let pointer = usize::from(read_u16(body, offset + 16 + index * 2)?);
+        // A flow with two destination slots leaves the unused one (for example the
+        // secondary network of a device with redundancy off) as a null pointer.
+        if pointer == 0 {
+            destination_slots.push(None);
+            continue;
+        }
         let socket = object(pointer, 8)?;
         if socket[0] < 8 || socket[1] != 2 {
             return None;
@@ -1179,11 +1186,12 @@ fn parse_flow_record(
         let address = std::net::Ipv4Addr::new(socket[4], socket[5], socket[6], socket[7]);
         multicast &= address.is_multicast();
         unicast &= !address.is_multicast();
-        destinations.push(
-            serde_json::json!({"address":address,"port":read_u16(socket,2)?,"interface":null}),
-        );
+        let destination =
+            serde_json::json!({"address":address,"port":read_u16(socket,2)?,"interface":null});
+        destination_slots.push(Some(destination.clone()));
+        destinations.push(destination);
     }
-    let flow_type = if destination_count == 0 {
+    let flow_type = if destinations.is_empty() {
         "unknown"
     } else if multicast {
         "multicast"
@@ -1207,11 +1215,11 @@ fn parse_flow_record(
         inventory_layout: "fixed",
         media_class,
         media_mode,
-        primary_destination: destinations.first().cloned(),
+        primary_destination: destination_slots.first().cloned().flatten(),
         raw_extension,
         raw_format_metadata,
         sample_rate,
-        secondary_destination: destinations.get(1).cloned(),
+        secondary_destination: destination_slots.get(1).cloned().flatten(),
         destinations,
     })
 }

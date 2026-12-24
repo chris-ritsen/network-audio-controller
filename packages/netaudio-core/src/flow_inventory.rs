@@ -180,12 +180,16 @@ impl FlowInventory {
 
         let mut numbers = HashSet::with_capacity(page.identifiers.len());
 
-        let bounded_by_capacity = self.direction == FlowDirection::Transmitter;
+        // A transmitter page's capacity is the number of record slots in one page (16 on
+        // Brooklyn II devices), not the device's flow capacity: a device with more flows
+        // answers MORE_PAGES and continues from the next flow number. Bound transmitter
+        // flow numbers by the protocol's flow identifier range instead.
+        let transmitter = self.direction == FlowDirection::Transmitter;
 
         for number in &page.identifiers {
             if *number == 0
-                || (bounded_by_capacity && *number > u16::from(page.capacity))
-                || (self.direction == FlowDirection::Receiver && *number < self.starting_flow)
+                || (transmitter && *number > crate::commands::MAX_LEGACY_FLOW_ID)
+                || *number < self.starting_flow
                 || self.identifiers.contains(number)
                 || !numbers.insert(*number)
             {
@@ -204,7 +208,7 @@ impl FlowInventory {
                     .ok_or("flow identifier overflow")?;
 
                 if next <= self.starting_flow
-                    || (bounded_by_capacity && next > u16::from(page.capacity))
+                    || (transmitter && next > crate::commands::MAX_LEGACY_FLOW_ID)
                 {
                     return Err("flow page made no progress");
                 }
@@ -237,8 +241,11 @@ impl FlowInventory {
             final_page["complete"] = json!(true);
             self.complete = Some(final_page);
         } else {
+            // After pagination the page capacity understates the device: report at least the
+            // highest flow number the device listed.
+            let highest = self.identifiers.iter().copied().max().unwrap_or(0);
             self.complete = Some(json!({
-                "maximum_flow_slots": page.capacity,
+                "maximum_flow_slots": u16::from(page.capacity).max(highest),
                 "reported_flow_count": self.records.len(),
                 "flows": self.records,
             }));
@@ -327,5 +334,77 @@ impl FlowInventory {
         } else {
             InventoryState::pending(command)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::PROTOCOL_DANTE_FLOW;
+
+    fn page(hex: &str) -> Vec<u8> {
+        let hex = hex.trim();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn collect(pages: &[&str]) -> Value {
+        let mut inventory =
+            FlowInventory::new(FlowDirection::Transmitter, PROTOCOL_DANTE_FLOW, 8).unwrap();
+        for hex in pages {
+            inventory.accept(&page(hex)).unwrap();
+        }
+        inventory.complete.expect("inventory complete")
+    }
+
+    /// Captured from a Brooklyn II device with 28 transmit flows: 16 per page, the first
+    /// page answers MORE_PAGES and the second starts at flow 17 and ends with flow 32.
+    #[test]
+    fn transmitter_inventory_continues_past_one_page() {
+        let first = include_str!("testdata/tx_flows_brooklyn2_28_flows_from_1.hex");
+        let second = include_str!("testdata/tx_flows_brooklyn2_28_flows_from_17.hex");
+
+        let mut inventory =
+            FlowInventory::new(FlowDirection::Transmitter, PROTOCOL_DANTE_FLOW, 8).unwrap();
+        inventory.accept(&page(first)).unwrap();
+        assert!(inventory.complete.is_none());
+        assert_eq!(inventory.starting_flow, 17);
+
+        let complete = collect(&[first, second]);
+        let flows = complete["flows"].as_array().unwrap();
+        assert_eq!(flows.len(), 28);
+        assert_eq!(flows[0]["flow_number"], 1);
+        assert_eq!(flows[27]["flow_number"], 32);
+        assert_eq!(flows[27]["flow_type"], "multicast");
+        assert_eq!(complete["maximum_flow_slots"], 32);
+    }
+
+    /// Captured from a device whose flow 3 has two destination slots, the second a null
+    /// pointer. The page used to be rejected as malformed.
+    #[test]
+    fn transmitter_flow_with_null_second_destination_parses() {
+        let complete = collect(&[
+            include_str!("testdata/tx_flows_null_second_destination_from_1.hex"),
+            include_str!("testdata/tx_flows_null_second_destination_from_17.hex"),
+        ]);
+        let flows = complete["flows"].as_array().unwrap();
+        assert_eq!(flows.len(), 17);
+        let flow = &flows[2];
+        assert_eq!(flow["flow_number"], 3);
+        assert_eq!(flow["flow_type"], "unicast");
+        assert_eq!(flow["destinations"].as_array().unwrap().len(), 1);
+        assert!(flow["primary_destination"].is_object());
+        assert!(flow["secondary_destination"].is_null());
+    }
+
+    #[test]
+    fn repeated_page_is_rejected() {
+        let first = include_str!("testdata/tx_flows_brooklyn2_28_flows_from_1.hex");
+        let mut inventory =
+            FlowInventory::new(FlowDirection::Transmitter, PROTOCOL_DANTE_FLOW, 8).unwrap();
+        inventory.accept(&page(first)).unwrap();
+        assert!(inventory.accept(&page(first)).is_err());
     }
 }
