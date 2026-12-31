@@ -158,10 +158,6 @@ pub fn parse_channel_audio_metadata(response: &[u8]) -> Option<ChannelAudioMetad
         return None;
     }
 
-    if envelope.opcode == OPCODE_TX_CHANNEL_INFO && *envelope.body.first()? != 0 {
-        return None;
-    }
-
     let record_size = match envelope.opcode {
         OPCODE_TX_CHANNEL_INFO => TX_RECORD_SIZE,
         OPCODE_RX_CHANNELS => RX_RECORD_SIZE,
