@@ -20,6 +20,7 @@ const FIELDS = [
   "clock_role",
   "preferred_leader",
   "is_locked",
+  "device_locking_supported",
   "product_version",
   "friendly_product_version",
   "platform_software_version",
