@@ -68,7 +68,11 @@ export const DEVICE_FILTERS = [
   {
     id: "lock",
     label: t("Device lock"),
-    values: (device) => [boolean(device.is_locked, "Locked", "Unlocked")],
+    values: (device) => [
+      device.is_locked == null && device.device_locking_supported === false
+        ? "Unsupported"
+        : boolean(device.is_locked, "Locked", "Unlocked"),
+    ],
   },
   {
     id: "sample-rate",

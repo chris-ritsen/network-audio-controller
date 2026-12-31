@@ -128,7 +128,9 @@ const INFO_COLUMNS = [
   {
     cell: (device) =>
       device.is_locked == null
-        ? ""
+        ? device.device_locking_supported === false
+          ? t("Unsupported")
+          : ""
         : device.is_locked
           ? t("Locked")
           : t("Unlocked"),
@@ -324,6 +326,7 @@ const AES67_STATES = new Set([
   "Disable pending",
   "Configured enabled",
   "Configured disabled",
+  "Unsupported",
 ]);
 
 function aes67Label(device) {
